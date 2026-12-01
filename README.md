@@ -21,12 +21,12 @@ Selecciona la rama de la versión y ejecuta el script.
 
 ```bash
 git switch release-12
-bin/inicializar ../mi-plugin ITSD-123 id12_itsd_123 /ruta/idempiere System \
+bin/inicializar ../mi-plugin ITSD-123 id12_itsd_123 /ruta/idempiere SYSTEM \
   mi.bundle/META-INF/2Pack_1.0.0.zip \
   mi.bundle/META-INF/2Pack_1.0.1.zip
 ```
 
-`System` es el valor de búsqueda del cliente en iDempiere. Usa el valor del cliente al que corresponda cada ejecución. Las rutas relativas de los ZIP se resuelven desde el clon del plugin. El orden de los argumentos determina el orden de instalación.
+`SYSTEM` es el valor de búsqueda del cliente en iDempiere. Usa el valor del cliente al que corresponda cada ejecución. Las rutas relativas de los ZIP se resuelven desde el clon del plugin. El orden de los argumentos determina el orden de instalación.
 
 Por defecto el script conecta a `localhost:5432` y usa `postgres` como base de mantenimiento. Puedes fijar `PGHOST`, `PGPORT` y `PGMAINTENANCE_DB`.
 
