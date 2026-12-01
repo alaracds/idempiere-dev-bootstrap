@@ -45,7 +45,7 @@ bin/inicializar-docker ../plugins/com.cdsoftware.finreport ITSD-123 18443
 
 El primer argumento es la raíz del repositorio del plugin. También puedes usar su nombre si está en `../plugins`. El puerto predeterminado es `8443` y el cuarto argumento permite indicar el valor de cliente, que por defecto es `SYSTEM`.
 
-Después del cliente puedes pasar los plugins previos en el orden en que se deben instalar. Se toman los 2Packs de la rama de release exacta de cada dependencia. Para `finreport`, el inicializador carga primero `com.cdsoftware.base`, que aporta el tipo de entidad `CDS`. Busca el clon de `base` junto al de `finreport`. Si está en otra ubicación, pasa su ruta como plugin previo.
+El comando de ejemplo prueba los 2Packs de `finreport` sobre la plantilla limpia. Si PackIn detecta una dependencia ausente, el inicializador muestra el error, sale con un código distinto de cero y detiene el arranque de iDempiere. Para probar una composición elegida de antemano, puedes indicar plugins previos después del cliente. Se toman los 2Packs de la rama de release exacta de cada plugin indicado.
 
 El script comprueba que exista en `origin` la rama con la versión exacta de la plantilla, por ejemplo `12.0.0`, que esté incorporada en `origin/master` y que el `Bundle-Version` de ambos commits coincida con esa versión. Crea la rama del ticket desde el `master` sincronizado en un worktree aparte, dentro del entorno del ticket.
 
