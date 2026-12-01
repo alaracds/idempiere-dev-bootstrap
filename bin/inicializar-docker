@@ -3,6 +3,7 @@ set -euo pipefail
 
 usage() {
     echo 'Uso: bin/inicializar-docker [--sync | --local] PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
+    echo '     bin/inicializar-docker (--status | --stop) PLUGIN RAMA_TICKET'
     echo '     bin/inicializar-docker --destroy PLUGIN RAMA_TICKET [--confirm]'
     echo '     bin/inicializar-docker --delete-branch PLUGIN RAMA_TICKET [--confirm]'
 }
@@ -18,6 +19,8 @@ mode=auto
 case "${1:-}" in
     --sync) mode=sync; shift ;;
     --local) mode=local; shift ;;
+    --status) mode=status; shift ;;
+    --stop) mode=stop; shift ;;
     --destroy) mode=destroy; shift ;;
     --delete-branch) mode=delete-branch; shift ;;
 esac
@@ -83,12 +86,38 @@ if [[ "$mode" == delete-branch ]]; then
     exit 0
 fi
 
-if [[ "$mode" == destroy ]]; then
-    (( $# == 2 )) || { [[ $# == 3 && $3 == --confirm ]] || fail 'Usa --destroy PLUGIN RAMA_TICKET [--confirm].'; }
+require_environment() {
     [[ ! -L "$project/.environments" && -d "$workspace" && ! -L "$workspace" &&
        -f "$workspace/compose.yaml" && ! -L "$workspace/compose.yaml" &&
        -f "$workspace/.env" && ! -L "$workspace/.env" ]] ||
         fail "No se encontró un entorno válido en $workspace."
+}
+
+environment_compose() {
+    docker compose --project-name "$environment" --project-directory "$workspace" \
+        --env-file "$workspace/.env" -f "$workspace/compose.yaml" "$@"
+}
+
+if [[ "$mode" == status || "$mode" == stop ]]; then
+    (( $# == 2 )) || fail "Usa --$mode PLUGIN RAMA_TICKET."
+    require_environment
+    if [[ -d "$workspace/plugin" ]]; then
+        [[ $(git -C "$workspace/plugin" symbolic-ref -q HEAD) == "refs/heads/$ticket" &&
+           $(git -C "$workspace/plugin" rev-parse --path-format=absolute --git-common-dir) == \
+           "$(git -C "$plugin" rev-parse --path-format=absolute --git-common-dir)" ]] ||
+            fail 'El entorno corresponde a otro repositorio o rama.'
+    fi
+    if [[ "$mode" == status ]]; then
+        environment_compose ps --all
+    else
+        environment_compose stop
+    fi
+    exit 0
+fi
+
+if [[ "$mode" == destroy ]]; then
+    (( $# == 2 )) || { [[ $# == 3 && $3 == --confirm ]] || fail 'Usa --destroy PLUGIN RAMA_TICKET [--confirm].'; }
+    require_environment
 
     worktree="$workspace/plugin"
     if [[ -e "$worktree" || -L "$worktree" ]]; then
@@ -107,8 +136,7 @@ if [[ "$mode" == destroy ]]; then
 
     printf 'Entorno: %s\nSe eliminarán los contenedores, la red, el volumen PostgreSQL, los logs y los archivos de este entorno.\nSe conservará la rama Git %s.\n' "$workspace" "$ticket"
     confirm_removal "¿Eliminar el entorno $environment y su base de datos?" "${3:-}" || exit 0
-    docker compose --project-name "$environment" --project-directory "$workspace" \
-        --env-file "$workspace/.env" -f "$workspace/compose.yaml" down --volumes
+    environment_compose down --volumes
     git -C "$plugin" worktree remove "$worktree"
     rm -r -- "$workspace"
     printf 'Entorno eliminado: %s\n' "$environment"
