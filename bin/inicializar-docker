@@ -299,6 +299,7 @@ for index in "${!pack_paths[@]}"; do
     archive="$target/200001010001_${client}_${path##*/}"
     git -C "${pack_repos[index]}" show "${pack_commits[index]}:$path" > "$archive"
     unzip -tq "$archive" >/dev/null || fail "ZIP inválido: $path"
+    printf '%s · %s\n' "${pack_repos[index]##*/}" "$path" > "$target/source"
     printf '2Pack %s\n' "$path"
 done
 
@@ -354,7 +355,11 @@ summarize_packin_failure() {
                 sub(/^.*\//, "", package)
                 sub(/^[0-9]+_[^_]+_/, "", package)
                 failed = 0
-                cause = detail = summary = ""
+                source = cause = detail = summary = ""
+            }
+            package && /^Origen 2Pack: / {
+                source = $0
+                sub(/^Origen 2Pack: /, "", source)
             }
             package && /ERROR: / {
                 cause = $0
@@ -376,6 +381,7 @@ summarize_packin_failure() {
                 if (!failed) exit 1
                 print ""
                 printf "2Pack fallido: %s\n", package
+                if (source) printf "Plugin y ruta: %s\n", source
                 if (cause) printf "Causa: %s\n", cause
                 else if (summary) printf "Resultado de PackIn: %s\n", summary
                 else print "PackIn no confirmó la instalación. Consulta el log completo."

@@ -8,6 +8,9 @@ for folder in /bootstrap/packin/*; do
     [[ ! -f "$marker" ]] || continue
 
     printf 'Aplicando 2Pack: %s\n' "$folder/"*.zip
+    if [[ -f "$folder/source" ]]; then
+        printf 'Origen 2Pack: %s\n' "$(cat "$folder/source")"
+    fi
     if ! "$IDEMPIERE_HOME/utils/RUN_ApplyPackInFromFolder.sh" "$folder" 2>&1 |
         tee /tmp/bootstrap-packin.log ||
         ! grep -Eq '^[[:space:]]*Error=false[[:space:]]*$' /tmp/bootstrap-packin.log ||
