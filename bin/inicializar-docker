@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    echo 'Uso: bin/inicializar-docker PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE]'
+}
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+if [[ ${1:-} == --help ]]; then
+    usage
+    exit 0
+fi
+if (( $# < 2 || $# > 4 )); then
+    usage >&2
+    exit 2
+fi
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+[[ -s "$project/templates/plugin-release" && -s "$project/templates/base.sql" ]] ||
+    fail 'Selecciona la rama release-N del inicializador.'
+release=$(cat "$project/templates/plugin-release")
+major=$(cat "$project/templates/version")
+[[ "$release" == "$major".* ]] || fail 'La plantilla y el release configurado no coinciden.'
+
+plugin=$1
+if [[ "$plugin" != */* && ! -d "$plugin" ]]; then
+    plugin="$project/../plugins/$plugin"
+fi
+plugin=$(cd -- "$plugin" && pwd -P)
+[[ $(git -C "$plugin" rev-parse --show-toplevel) == "$plugin" ]] ||
+    fail 'Indica la raíz del repositorio Git del plugin.'
+bundle=${plugin##*/}
+ticket=$2
+port=${3:-8443}
+client=${4:-SYSTEM}
+[[ "$ticket" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || fail 'Nombre de rama del ticket inválido.'
+git check-ref-format "refs/heads/$ticket" >/dev/null
+[[ "$ticket" != master && "$ticket" != "$release" ]] || fail 'Indica una rama nueva para el ticket.'
+if git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket"; then
+    fail "Ya existe la rama $ticket en $bundle."
+fi
+[[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'Puerto HTTPS inválido.'
+[[ "$client" =~ ^[a-zA-Z0-9.-]+$ && "$client" != ALL-CLIENTS* ]] ||
+    fail 'Indica el valor de búsqueda del cliente de destino.'
+
+git -C "$plugin" fetch --no-tags origin \
+    "refs/heads/$release:refs/remotes/origin/$release" \
+    'refs/heads/master:refs/remotes/origin/master' ||
+    fail "No se pudo sincronizar origin/master y origin/$release de $bundle."
+master=$(git -C "$plugin" rev-parse refs/remotes/origin/master)
+release_commit=$(git -C "$plugin" rev-parse "refs/remotes/origin/$release")
+git -C "$plugin" merge-base --is-ancestor "$release_commit" "$master" ||
+    fail "origin/master no incluye origin/$release de $bundle."
+
+for commit in "$release_commit" "$master"; do
+    manifest=$(git -C "$plugin" show "$commit:$bundle/META-INF/MANIFEST.MF") ||
+        fail "No se encontró el manifiesto de $bundle en $commit."
+    bundle_version=$(awk -F ': ' '$1 == "Bundle-Version" { sub(/\r$/, "", $2); print $2 }' <<< "$manifest")
+    [[ "$bundle_version" == "$release" || "$bundle_version" == "$release".* ]] ||
+        fail "Bundle-Version $bundle_version en $commit no coincide con $release."
+done
+
+pack_paths=$(git -C "$plugin" ls-tree -r --name-only "$master" -- "$bundle/META-INF" |
+    awk '/\/META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
+[[ -n "$pack_paths" ]] || fail "No hay 2Packs activos en $bundle/META-INF."
+
+docker compose version >/dev/null
+docker info --format '{{.ServerVersion}}' >/dev/null
+environment=$(printf '%s-%s' "$bundle" "$ticket" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')
+workspace="$project/.environments/$environment"
+mkdir -p "$project/.environments"
+mkdir "$workspace" || fail "Ya existe el entorno $workspace."
+printf 'Entorno del ticket: %s\n' "$workspace"
+cp -- "$project/docker/"{compose.yaml,init-db.sh,idempiere} "$project/templates/base.sql" "$workspace/"
+printf 'IDEMPIERE_MAJOR=%s\nWEB_PORT=%s\n' "$major" "$port" > "$workspace/.env"
+
+sequence=0
+while IFS= read -r path; do
+    sequence=$((sequence + 1))
+    printf -v folder '%06d' "$sequence"
+    target="$workspace/packin/$folder"
+    mkdir -p "$target"
+    archive="$target/200001010001_${client}_${path##*/}"
+    git -C "$plugin" show "$master:$path" > "$archive"
+    unzip -tq "$archive" >/dev/null || fail "ZIP inválido: $path"
+    printf '2Pack %s\n' "$path"
+done <<< "$pack_paths"
+
+git -C "$plugin" worktree add -b "$ticket" "$workspace/plugin" "$master"
+cd -- "$workspace"
+if ! docker compose up -d --wait --wait-timeout 600; then
+    docker compose logs --tail 80 >&2
+    fail "El entorno se conservó para diagnóstico en $workspace."
+fi
+printf 'iDempiere %s listo en https://127.0.0.1:%s/webui/\n' "$release" "$port"
