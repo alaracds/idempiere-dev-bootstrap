@@ -200,22 +200,30 @@ export IDEMPIERE_MAJOR="$major" WEB_PORT="$port" COMPOSE_PROJECT_NAME="$environm
 start_services() (
     set -e
     followers=()
-    trap 'if (( ${#followers[@]} )); then kill "${followers[@]}" 2>/dev/null || :; wait "${followers[@]}" 2>/dev/null || :; fi' EXIT
+    stop_log_readers() {
+        if (( ${#followers[@]} )); then
+            # These are direct Docker CLI readers. Closing them never stops a container.
+            kill -KILL "${followers[@]}" 2>/dev/null || :
+            wait "${followers[@]}" 2>/dev/null || :
+        fi
+    }
+    trap stop_log_readers EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
     printf 'Iniciando PostgreSQL y restaurando la plantilla de iDempiere %s.\n' "$release"
     docker compose up -d postgres || exit 1
-    docker compose logs --follow postgres &
+    postgres=$(docker compose ps --all --quiet postgres) || exit 1
+    [[ -n "$postgres" ]] || exit 1
+    docker logs --follow "$postgres" &
     followers+=("$!")
 
     printf 'Esperando a PostgreSQL para iniciar PackIn e iDempiere.\n'
     docker compose up -d idempiere || exit 1
-    docker compose logs --follow idempiere &
-    followers+=("$!")
-
     container=$(docker compose ps --all --quiet idempiere) || exit 1
     [[ -n "$container" ]] || exit 1
+    docker logs --follow "$container" &
+    followers+=("$!")
     deadline=$((SECONDS + 600))
     while (( SECONDS < deadline )); do
         state=$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$container") || exit 1
