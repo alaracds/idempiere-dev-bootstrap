@@ -4035,8 +4035,7 @@ ALTER FUNCTION adempiere.update_sequences() OWNER TO adempiere;
 CREATE OPERATOR adempiere.+ (
     FUNCTION = adempiere.adddays,
     LEFTARG = interval,
-    RIGHTARG = numeric,
-    COMMUTATOR = OPERATOR(adempiere.-)
+    RIGHTARG = numeric
 );
 
 
