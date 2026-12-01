@@ -3,6 +3,7 @@ set -euo pipefail
 
 usage() {
     echo 'Uso: bin/inicializar-docker [--sync | --local] PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
+    echo '     bin/inicializar-docker --destroy PLUGIN RAMA_TICKET [--confirm]'
 }
 fail() {
     printf '%s\n' "$*" >&2
@@ -16,6 +17,7 @@ mode=auto
 case "${1:-}" in
     --sync) mode=sync; shift ;;
     --local) mode=local; shift ;;
+    --destroy) mode=destroy; shift ;;
 esac
 if (( $# < 2 )); then
     usage >&2
@@ -23,12 +25,6 @@ if (( $# < 2 )); then
 fi
 
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-[[ -s "$project/templates/plugin-release" && -s "$project/templates/base.sql" ]] ||
-    fail 'Selecciona la rama release-N del inicializador.'
-release=$(cat "$project/templates/plugin-release")
-major=$(cat "$project/templates/version")
-[[ "$release" == "$major".* ]] || fail 'La plantilla y el release configurado no coinciden.'
-
 plugin_root() {
     local path=$1
     if [[ "$path" != */* && ! -d "$path" ]]; then
@@ -52,10 +48,51 @@ check_manifest() {
 plugin=$(plugin_root "$1")
 bundle=${plugin##*/}
 ticket=$2
-port=${3:-8443}
-client=${4:-SYSTEM}
 [[ "$ticket" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || fail 'Nombre de rama del ticket inválido.'
 git check-ref-format "refs/heads/$ticket" >/dev/null
+environment=$(printf '%s-%s' "$bundle" "$ticket" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')
+workspace="$project/.environments/$environment"
+
+if [[ "$mode" == destroy ]]; then
+    (( $# == 2 )) || { [[ $# == 3 && $3 == --confirm ]] || fail 'Usa --destroy PLUGIN RAMA_TICKET [--confirm].'; }
+    [[ ! -L "$project/.environments" && -d "$workspace" && ! -L "$workspace" &&
+       -f "$workspace/compose.yaml" && ! -L "$workspace/compose.yaml" &&
+       -f "$workspace/.env" && ! -L "$workspace/.env" ]] ||
+        fail "No se encontró un entorno válido en $workspace."
+
+    worktree="$workspace/plugin"
+    if [[ -e "$worktree" || -L "$worktree" ]]; then
+        [[ -d "$worktree" && ! -L "$worktree" && -f "$worktree/.git" && ! -L "$worktree/.git" ]] ||
+            fail "El árbol de trabajo no es válido: $worktree."
+        [[ $(git -C "$worktree" rev-parse --show-toplevel) == "$worktree" &&
+           $(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir) == \
+           "$(git -C "$plugin" rev-parse --path-format=absolute --git-common-dir)" &&
+           $(git -C "$worktree" symbolic-ref -q HEAD) == "refs/heads/$ticket" ]] ||
+            fail 'El árbol de trabajo no corresponde al repositorio y la rama indicados.'
+        changes=$(git -C "$worktree" status --porcelain --untracked-files=all --ignored)
+        [[ -z "$changes" ]] || fail "El árbol de trabajo contiene cambios o archivos locales: $worktree."
+    else
+        fail "No se encontró el árbol de trabajo del entorno: $worktree."
+    fi
+
+    printf 'Entorno: %s\nSe eliminarán los contenedores, la red, el volumen PostgreSQL, los logs y los archivos de este entorno.\nSe conservará la rama Git %s.\n' "$workspace" "$ticket"
+    [[ ${3:-} == --confirm ]] || exit 0
+    docker compose --project-name "$environment" --project-directory "$workspace" \
+        --env-file "$workspace/.env" -f "$workspace/compose.yaml" down --volumes
+    git -C "$plugin" worktree remove "$worktree"
+    rm -r -- "$workspace"
+    printf 'Entorno eliminado: %s\n' "$environment"
+    exit 0
+fi
+
+[[ -s "$project/templates/plugin-release" && -s "$project/templates/base.sql" ]] ||
+    fail 'Selecciona la rama release-N del inicializador.'
+release=$(cat "$project/templates/plugin-release")
+major=$(cat "$project/templates/version")
+[[ "$release" == "$major".* ]] || fail 'La plantilla y el release configurado no coinciden.'
+
+port=${3:-8443}
+client=${4:-SYSTEM}
 [[ "$ticket" != master && "$ticket" != "$release" ]] || fail 'Indica una rama nueva para el ticket.'
 if git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket"; then
     fail "Ya existe la rama $ticket en $bundle."
@@ -125,8 +162,6 @@ done
 
 docker compose version >/dev/null
 docker info --format '{{.ServerVersion}}' >/dev/null
-environment=$(printf '%s-%s' "$bundle" "$ticket" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')
-workspace="$project/.environments/$environment"
 mkdir -p "$project/.environments"
 mkdir "$workspace" || fail "Ya existe el entorno $workspace."
 printf 'Entorno del ticket: %s\n' "$workspace"
