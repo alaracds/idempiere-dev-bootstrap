@@ -40,10 +40,13 @@ Usa Docker Engine y Docker Compose v2. Desde la rama del inicializador para iDem
 
 ```bash
 git switch release-12
-bin/inicializar-docker ../plugins/com.cdsoftware.finreport ITSD-123 18443
+bin/inicializar-docker ../plugins/com.cdsoftware.finreport ITSD-123 18443 SYSTEM \
+  ../plugins/com.cdsoftware.base
 ```
 
 El primer argumento es la raíz del repositorio del plugin. También puedes usar su nombre si está en `../plugins`. El puerto predeterminado es `8443` y el cuarto argumento permite indicar el valor de cliente, que por defecto es `SYSTEM`.
+
+Después del cliente puedes pasar los plugins previos en el orden en que se deben instalar. Se toman los 2Packs de la rama de release exacta de cada dependencia. En el ejemplo, `com.cdsoftware.base` aporta el tipo de entidad `CDS` que requiere `finreport`.
 
 El script comprueba que exista en `origin` la rama con la versión exacta de la plantilla, por ejemplo `12.0.0`, que esté incorporada en `origin/master` y que el `Bundle-Version` de ambos commits coincida con esa versión. Crea la rama del ticket desde el `master` sincronizado en un worktree aparte, dentro del entorno del ticket.
 
