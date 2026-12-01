@@ -71,28 +71,10 @@ git -C "$plugin" merge-base --is-ancestor "$release_commit" "$master" ||
 check_manifest "$plugin" "$release_commit"
 check_manifest "$plugin" "$master"
 
-dependencies=()
-for dependency in "${@:5}"; do
-    dependencies+=("$(plugin_root "$dependency")")
-done
-if [[ "$bundle" == com.cdsoftware.finreport ]]; then
-    base_plugin="${plugin%/*}/com.cdsoftware.base"
-    extra_dependencies=()
-    for repo in "${dependencies[@]}"; do
-        if [[ "${repo##*/}" == com.cdsoftware.base ]]; then
-            base_plugin=$repo
-        else
-            extra_dependencies+=("$repo")
-        fi
-    done
-    [[ -d "$base_plugin" ]] ||
-        fail 'finreport requiere com.cdsoftware.base. Clónalo junto a finreport o pasa su ruta como plugin previo.'
-    dependencies=("$(plugin_root "$base_plugin")" "${extra_dependencies[@]}")
-fi
-
 repos=()
 commits=()
-for repo in "${dependencies[@]}"; do
+for dependency in "${@:5}"; do
+    repo=$(plugin_root "$dependency")
     [[ "$repo" != "$plugin" ]] || fail 'El plugin principal no puede ser su propia dependencia.'
     git -C "$repo" fetch --no-tags origin "refs/heads/$release:refs/remotes/origin/$release" ||
         fail "No se pudo sincronizar origin/$release de ${repo##*/}."
