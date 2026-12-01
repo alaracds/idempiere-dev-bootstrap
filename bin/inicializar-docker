@@ -242,16 +242,18 @@ resolve_dependency() {
 
 resolve_required_bundles() {
     local repo=$1 commit=$2 declared name required_repo
+    local -a names
     declared=$(required_bundles "$repo" "$commit")
     [[ -n "$declared" ]] || return 0
-    while IFS= read -r name; do
+    mapfile -t names <<< "$declared"
+    for name in "${names[@]}"; do
         required_repo=${explicit_repos[$name]:-"${plugin%/*}/$name"}
         [[ -d "$required_repo" ]] ||
             fail "${repo##*/} requiere $name en Require-Bundle. Clona $name junto al plugin o indica su ruta como plugin previo."
         required_repo=$(plugin_root "$required_repo")
         printf 'Dependencia declarada: %s requiere %s.\n' "${repo##*/}" "$name"
         resolve_dependency "$required_repo"
-    done <<< "$declared"
+    done
 }
 
 visiting[$bundle]=1
