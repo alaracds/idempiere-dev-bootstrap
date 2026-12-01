@@ -234,15 +234,13 @@ required_bundles() {
 docker compose version >/dev/null
 docker info --format '{{.ServerVersion}}' >/dev/null
 platform=$(docker run --rm --network none --entrypoint /bin/sh "idempiereofficial/idempiere:$major-release" -c '
-    for jar in "$IDEMPIERE_HOME"/plugins/*.jar; do
-        unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null |
-            awk -F "[:;]" "/^Bundle-SymbolicName:/ { gsub(/^[[:space:]]+|[[:space:]]+$/, \$2); print \$2; exit }"
-    done
+    cd "$IDEMPIERE_HOME" || exit 1
+    cut -d , -f 1 configuration/org.eclipse.equinox.simpleconfigurator/bundles.info
 ') || fail "No se pudieron identificar los bundles de la imagen de iDempiere $major."
 [[ -n "$platform" ]] || fail 'La imagen no devolvió su inventario de bundles.'
 declare -A platform_bundles=()
 while IFS= read -r name; do
-    [[ -z "$name" ]] || platform_bundles[$name]=1
+    [[ ! "$name" =~ ^[[:alnum:]_.-]+$ ]] || platform_bundles[$name]=1
 done <<< "$platform"
 
 repos=()
