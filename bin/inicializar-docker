@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Uso: bin/inicializar-docker PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE]'
+    echo 'Uso: bin/inicializar-docker PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
 }
 fail() {
     printf '%s\n' "$*" >&2
@@ -12,7 +12,7 @@ if [[ ${1:-} == --help ]]; then
     usage
     exit 0
 fi
-if (( $# < 2 || $# > 4 )); then
+if (( $# < 2 )); then
     usage >&2
     exit 2
 fi
@@ -24,13 +24,27 @@ release=$(cat "$project/templates/plugin-release")
 major=$(cat "$project/templates/version")
 [[ "$release" == "$major".* ]] || fail 'La plantilla y el release configurado no coinciden.'
 
-plugin=$1
-if [[ "$plugin" != */* && ! -d "$plugin" ]]; then
-    plugin="$project/../plugins/$plugin"
-fi
-plugin=$(cd -- "$plugin" && pwd -P)
-[[ $(git -C "$plugin" rev-parse --show-toplevel) == "$plugin" ]] ||
-    fail 'Indica la raíz del repositorio Git del plugin.'
+plugin_root() {
+    local path=$1
+    if [[ "$path" != */* && ! -d "$path" ]]; then
+        path="$project/../plugins/$path"
+    fi
+    path=$(cd -- "$path" && pwd -P) || return
+    [[ $(git -C "$path" rev-parse --show-toplevel) == "$path" ]] ||
+        fail "Indica la raíz de un repositorio Git de plugin: $path."
+    printf '%s\n' "$path"
+}
+
+check_manifest() {
+    local repo=$1 commit=$2 bundle_id=${1##*/} manifest bundle_version
+    manifest=$(git -C "$repo" show "$commit:$bundle_id/META-INF/MANIFEST.MF") ||
+        fail "No se encontró el manifiesto de $bundle_id en $commit."
+    bundle_version=$(awk -F ': ' '$1 == "Bundle-Version" { sub(/\r$/, "", $2); print $2 }' <<< "$manifest")
+    [[ "$bundle_version" == "$release" || "$bundle_version" == "$release".* ]] ||
+        fail "Bundle-Version $bundle_version de $bundle_id en $commit no coincide con $release."
+}
+
+plugin=$(plugin_root "$1")
 bundle=${plugin##*/}
 ticket=$2
 port=${3:-8443}
@@ -54,17 +68,39 @@ release_commit=$(git -C "$plugin" rev-parse "refs/remotes/origin/$release")
 git -C "$plugin" merge-base --is-ancestor "$release_commit" "$master" ||
     fail "origin/master no incluye origin/$release de $bundle."
 
-for commit in "$release_commit" "$master"; do
-    manifest=$(git -C "$plugin" show "$commit:$bundle/META-INF/MANIFEST.MF") ||
-        fail "No se encontró el manifiesto de $bundle en $commit."
-    bundle_version=$(awk -F ': ' '$1 == "Bundle-Version" { sub(/\r$/, "", $2); print $2 }' <<< "$manifest")
-    [[ "$bundle_version" == "$release" || "$bundle_version" == "$release".* ]] ||
-        fail "Bundle-Version $bundle_version en $commit no coincide con $release."
-done
+check_manifest "$plugin" "$release_commit"
+check_manifest "$plugin" "$master"
 
-pack_paths=$(git -C "$plugin" ls-tree -r --name-only "$master" -- "$bundle/META-INF" |
-    awk '/\/META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
-[[ -n "$pack_paths" ]] || fail "No hay 2Packs activos en $bundle/META-INF."
+repos=()
+commits=()
+for dependency in "${@:5}"; do
+    repo=$(plugin_root "$dependency")
+    [[ "$repo" != "$plugin" ]] || fail 'El plugin principal no puede ser su propia dependencia.'
+    git -C "$repo" fetch --no-tags origin "refs/heads/$release:refs/remotes/origin/$release" ||
+        fail "No se pudo sincronizar origin/$release de ${repo##*/}."
+    commit=$(git -C "$repo" rev-parse "refs/remotes/origin/$release")
+    check_manifest "$repo" "$commit"
+    repos+=("$repo")
+    commits+=("$commit")
+done
+repos+=("$plugin")
+commits+=("$master")
+
+pack_repos=()
+pack_commits=()
+pack_paths=()
+for index in "${!repos[@]}"; do
+    repo=${repos[index]}
+    commit=${commits[index]}
+    paths=$(git -C "$repo" ls-tree -r --name-only "$commit" -- "${repo##*/}/META-INF" |
+        awk '/\/META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
+    [[ -n "$paths" ]] || fail "No hay 2Packs activos en ${repo##*/}/META-INF."
+    while IFS= read -r path; do
+        pack_repos+=("$repo")
+        pack_commits+=("$commit")
+        pack_paths+=("$path")
+    done <<< "$paths"
+done
 
 docker compose version >/dev/null
 docker info --format '{{.ServerVersion}}' >/dev/null
@@ -77,19 +113,21 @@ cp -- "$project/docker/"{compose.yaml,init-db.sh,idempiere} "$project/templates/
 printf 'IDEMPIERE_MAJOR=%s\nWEB_PORT=%s\n' "$major" "$port" > "$workspace/.env"
 
 sequence=0
-while IFS= read -r path; do
+for index in "${!pack_paths[@]}"; do
+    path=${pack_paths[index]}
     sequence=$((sequence + 1))
     printf -v folder '%06d' "$sequence"
     target="$workspace/packin/$folder"
     mkdir -p "$target"
     archive="$target/200001010001_${client}_${path##*/}"
-    git -C "$plugin" show "$master:$path" > "$archive"
+    git -C "${pack_repos[index]}" show "${pack_commits[index]}:$path" > "$archive"
     unzip -tq "$archive" >/dev/null || fail "ZIP inválido: $path"
     printf '2Pack %s\n' "$path"
-done <<< "$pack_paths"
+done
 
 git -C "$plugin" worktree add -b "$ticket" "$workspace/plugin" "$master"
 cd -- "$workspace"
+export IDEMPIERE_MAJOR="$major" WEB_PORT="$port" COMPOSE_PROJECT_NAME="$environment"
 if ! docker compose up -d --wait --wait-timeout 600; then
     docker compose logs --tail 80 >&2
     fail "El entorno se conservó para diagnóstico en $workspace."
