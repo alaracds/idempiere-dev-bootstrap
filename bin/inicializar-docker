@@ -237,8 +237,53 @@ start_services() (
     exit 1
 )
 
+summarize_packin_failure() {
+    docker compose logs --no-color --no-log-prefix idempiere 2>/dev/null |
+        awk '
+            /Aplicando 2Pack: / {
+                package = $0
+                sub(/^.*Aplicando 2Pack: /, "", package)
+                sub(/^.*\//, "", package)
+                sub(/^[0-9]+_[^_]+_/, "", package)
+                failed = 0
+                cause = detail = summary = ""
+            }
+            package && /ERROR: / {
+                cause = $0
+                sub(/^.*ERROR: +/, "", cause)
+                detail = ""
+            }
+            package && /^[[:space:]]*Detail: / {
+                detail = $0
+                sub(/^[[:space:]]*Detail: +/, "", detail)
+                sub(/; State=.*$/, "", detail)
+            }
+            package && /^[[:space:]]*Error=true[[:space:]]*$/ { failed = 1 }
+            package && /^PackIn falló:/ { failed = 1 }
+            package && /^[[:space:]]*Summary=/ {
+                summary = $0
+                sub(/^[[:space:]]*Summary=/, "", summary)
+            }
+            END {
+                if (!failed) exit 1
+                print ""
+                printf "2Pack fallido: %s\n", package
+                if (cause) printf "Causa: %s\n", cause
+                else if (summary) printf "Resultado de PackIn: %s\n", summary
+                else print "PackIn no confirmó la instalación. Consulta el log completo."
+                if (detail) printf "Detalle: %s\n", detail
+                if (tolower(detail) ~ /not present in table "ad_entitytype"/)
+                    print "Cómo proceder: verifica si el 2Pack debe incluir ese tipo de entidad o si el plugin debe declarar qué paquete lo aporta. Después, vuelve a probar sobre una base limpia."
+                else
+                    print "Cómo proceder: revisa el registro o la dependencia que indica PackIn, corrige el paquete o sus prerrequisitos y vuelve a probar sobre una base limpia."
+            }
+        '
+}
+
 if ! start_services; then
-    docker compose logs --tail 80 >&2 || :
+    if ! summarize_packin_failure >&2; then
+        docker compose logs --tail 80 >&2 || :
+    fi
     fail "El entorno se conservó para diagnóstico en $workspace."
 fi
 printf 'iDempiere %s listo en https://127.0.0.1:%s/webui/\n' "$release" "$port"

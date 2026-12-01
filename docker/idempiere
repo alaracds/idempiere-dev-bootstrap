@@ -8,10 +8,13 @@ for folder in /bootstrap/packin/*; do
     [[ ! -f "$marker" ]] || continue
 
     printf 'Aplicando 2Pack: %s\n' "$folder/"*.zip
-    "$IDEMPIERE_HOME/utils/RUN_ApplyPackInFromFolder.sh" "$folder" 2>&1 |
-        tee /tmp/bootstrap-packin.log
-    grep -Eq '^[[:space:]]*Error=false[[:space:]]*$' /tmp/bootstrap-packin.log
-    grep -Fq "Successful application of $folder/" /tmp/bootstrap-packin.log
+    if ! "$IDEMPIERE_HOME/utils/RUN_ApplyPackInFromFolder.sh" "$folder" 2>&1 |
+        tee /tmp/bootstrap-packin.log ||
+        ! grep -Eq '^[[:space:]]*Error=false[[:space:]]*$' /tmp/bootstrap-packin.log ||
+        ! grep -Fq "Successful application of $folder/" /tmp/bootstrap-packin.log; then
+        echo 'PackIn falló: la instalación del paquete no se confirmó.' >&2
+        exit 1
+    fi
     touch "$marker"
 done
 
