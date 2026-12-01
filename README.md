@@ -57,7 +57,7 @@ Abre la URL que imprime el script al quedar disponible iDempiere. Desde el direc
 
 ### Destruir un entorno
 
-Primero consulta qué se eliminará. Añade `--confirm` para ejecutar la destrucción.
+El comando muestra qué se eliminará y pide confirmación en la terminal. Escribe `s` para continuar. Pulsa Enter para cancelar. Usa `--confirm` para autorizar la destrucción en una ejecución sin interacción.
 
 ```bash
 bin/inicializar-docker --destroy ../plugins/com.cdsoftware.finreport ITSD-123

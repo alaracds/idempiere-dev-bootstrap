@@ -76,7 +76,14 @@ if [[ "$mode" == destroy ]]; then
     fi
 
     printf 'Entorno: %s\nSe eliminarán los contenedores, la red, el volumen PostgreSQL, los logs y los archivos de este entorno.\nSe conservará la rama Git %s.\n' "$workspace" "$ticket"
-    [[ ${3:-} == --confirm ]] || exit 0
+    if [[ ${3:-} != --confirm ]]; then
+        [[ -t 0 ]] || fail 'La confirmación requiere una terminal. Usa --confirm para autorizar la eliminación sin interacción.'
+        if ! read -r -p "¿Eliminar el entorno $environment y su base de datos? [s/N] " answer ||
+            [[ "$answer" != s && "$answer" != S ]]; then
+            echo 'Eliminación cancelada.'
+            exit 0
+        fi
+    fi
     docker compose --project-name "$environment" --project-directory "$workspace" \
         --env-file "$workspace/.env" -f "$workspace/compose.yaml" down --volumes
     git -C "$plugin" worktree remove "$worktree"
