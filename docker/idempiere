@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The official entrypoint has configured the server and migrated the seed before invoking this command.
+for folder in /bootstrap/packin/*; do
+    name=${folder##*/}
+    marker="$IDEMPIERE_HOME/.bootstrap-packin-$name"
+    [[ ! -f "$marker" ]] || continue
+
+    if ! "$IDEMPIERE_HOME/utils/RUN_ApplyPackInFromFolder.sh" "$folder" > /tmp/bootstrap-packin.log 2>&1; then
+        cat /tmp/bootstrap-packin.log >&2
+        exit 1
+    fi
+    cat /tmp/bootstrap-packin.log
+    grep -Eq '^[[:space:]]*Error=false[[:space:]]*$' /tmp/bootstrap-packin.log
+    grep -Fq "Successful application of $folder/" /tmp/bootstrap-packin.log
+    touch "$marker"
+done
+
+exec "$IDEMPIERE_HOME/idempiere-server.sh" "$@"

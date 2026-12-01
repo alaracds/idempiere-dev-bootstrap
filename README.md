@@ -33,3 +33,22 @@ Por defecto el script conecta a `localhost:5432` y usa `postgres` como base de m
 El script sincroniza `master` por avance rápido, crea la rama del ticket, crea una base desde `template0`, restaura el SQL y ejecuta el cargador oficial por cada 2Pack. Si falla la restauración o la instalación, conserva la rama y la base para diagnóstico. Para volver a ejecutar el flujo completo, usa una rama y base nuevas.
 
 La auditoría de traducciones corresponde a la segunda etapa del flujo.
+
+## Entorno de ticket con Docker
+
+Usa Docker Engine y Docker Compose v2. Desde la rama del inicializador para iDempiere 12, ejecuta:
+
+```bash
+git switch release-12
+bin/inicializar-docker ../plugins/com.cdsoftware.finreport ITSD-123 18443
+```
+
+El primer argumento es la raíz del repositorio del plugin. También puedes usar su nombre si está en `../plugins`. El puerto predeterminado es `8443` y el cuarto argumento permite indicar el valor de cliente, que por defecto es `SYSTEM`.
+
+El script comprueba que exista en `origin` la rama con la versión exacta de la plantilla, por ejemplo `12.0.0`, que esté incorporada en `origin/master` y que el `Bundle-Version` de ambos commits coincida con esa versión. Crea la rama del ticket desde el `master` sincronizado en un worktree aparte, dentro del entorno del ticket.
+
+PostgreSQL importa la plantilla SQL en un volumen propio. La imagen oficial configura iDempiere y ejecuta PackIn para los ZIP versionados en `META-INF` antes de iniciar la aplicación. Si hay varios, se cargan en orden de versión. Si PackIn falla, el comando informa el error y conserva el entorno y los logs. El entorno prepara los metadatos del plugin. Las funciones que ejecutan código Java requieren además instalar el bundle OSGi compilado.
+
+Abre la URL que imprime el script al quedar disponible iDempiere. Desde el directorio del entorno puedes consultar `docker compose logs`, detenerlo con `docker compose stop` y levantarlo de nuevo con `docker compose up -d`. La base vive en Docker y la interfaz HTTPS solo se publica en el equipo local.
+
+[Imagen oficial de iDempiere](https://github.com/idempiere/idempiere-docker)
