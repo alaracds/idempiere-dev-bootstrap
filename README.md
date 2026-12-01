@@ -64,4 +64,10 @@ bin/inicializar-docker --destroy ../plugins/com.cdsoftware.finreport ITSD-123
 bin/inicializar-docker --destroy ../plugins/com.cdsoftware.finreport ITSD-123 --confirm
 ```
 
-La destrucción elimina los contenedores, la red, el volumen PostgreSQL y el directorio del entorno. La rama Git se conserva con sus commits. El comando verifica que el worktree pertenezca al plugin y a la rama indicados y se detiene si encuentra cambios, archivos sin seguimiento o archivos ignorados. Para una prueba nueva, elige un nombre de rama nuevo.
+La destrucción elimina los contenedores, la red, el volumen PostgreSQL y el directorio del entorno. La rama Git se conserva con sus commits. El comando verifica que el worktree pertenezca al plugin y a la rama indicados y se detiene si encuentra cambios, archivos sin seguimiento o archivos ignorados. Si quieres volver a usar el mismo nombre, puedes borrar la rama de prueba después de destruir el entorno.
+
+```bash
+bin/inicializar-docker --delete-branch ../plugins/com.cdsoftware.finreport ITSD-123
+```
+
+El comando pide confirmación y usa `git branch -d`. Git puede rechazar la eliminación si la rama está activa en otro worktree o si tiene commits pendientes de integrar. Puedes añadir `--confirm` para una ejecución sin interacción.
