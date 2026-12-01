@@ -80,7 +80,12 @@ if [[ "$mode" == delete-branch ]]; then
     git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket" ||
         fail "No existe la rama local $ticket en $bundle."
     confirm_removal "¿Eliminar la rama local $ticket de $bundle?" "${3:-}" || exit 0
-    if ! git -C "$plugin" branch -d -- "$ticket"; then
+    delete_config=()
+    if git -C "$plugin" merge-base --is-ancestor "refs/heads/$ticket" refs/remotes/origin/master 2>/dev/null; then
+        # Use the fetched master as the integration check without changing either local branch.
+        delete_config=(-c "branch.$ticket.remote=origin" -c "branch.$ticket.merge=refs/heads/master")
+    fi
+    if ! git -C "$plugin" "${delete_config[@]}" branch -d -- "$ticket"; then
         fail "No se pudo eliminar $ticket de forma segura. Revisa los commits pendientes de integrar y los worktrees que usan esa rama."
     fi
     exit 0
