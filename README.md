@@ -55,6 +55,17 @@ Abre la URL que imprime el script al quedar disponible iDempiere. Desde el direc
 
 [Imagen oficial de iDempiere](https://github.com/idempiere/idempiere-docker)
 
+### Consultar o detener un entorno
+
+Desde la raíz del inicializador, indica el plugin y la rama del ticket.
+
+```bash
+bin/inicializar-docker --status ../plugins/com.cdsoftware.finreport ITSD-123
+bin/inicializar-docker --stop ../plugins/com.cdsoftware.finreport ITSD-123
+```
+
+`--status` muestra los contenedores activos y detenidos. `--stop` detiene los servicios y conserva el volumen de PostgreSQL.
+
 ### Destruir un entorno
 
 El comando muestra qué se eliminará y pide confirmación en la terminal. Escribe `s` para continuar. Pulsa Enter para cancelar. Usa `--confirm` para autorizar la destrucción en una ejecución sin interacción.
