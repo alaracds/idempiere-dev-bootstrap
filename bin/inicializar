@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    echo 'Uso: bin/inicializar REPO_PLUGIN RAMA_TICKET BASE_NUEVA IDEMPIERE_HOME VALOR_CLIENTE 2PACK.zip [2PACK.zip ...]'
+}
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+property() {
+    awk -v key="$1" 'index($0, key "=") == 1 { sub(/\r$/, ""); print substr($0, length(key)+2) }' "$2"
+}
+
+if [[ ${1:-} == --help ]]; then
+    usage
+    exit 0
+fi
+if (( $# < 6 )); then
+    usage >&2
+    exit 2
+fi
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+plugin=$(cd -- "$1" && pwd -P)
+ticket=$2
+database=$3
+export IDEMPIERE_HOME
+IDEMPIERE_HOME=$(cd -- "$4" && pwd -P)
+client=$5
+shift 5
+
+[[ -s "$project/templates/base.sql" && -s "$project/templates/version" ]] ||
+    fail 'Selecciona una rama release-N del inicializador.'
+version=$(cat "$project/templates/version")
+[[ "$database" =~ ^[a-z][a-z0-9_]{0,62}$ ]] || fail 'Nombre de base PostgreSQL inválido.'
+[[ "$client" =~ ^[a-zA-Z0-9.-]+$ && "$client" != ALL-CLIENTS* ]] ||
+    fail 'Indica el valor de búsqueda de un cliente de destino.'
+[[ "$ticket" != master && "$ticket" != -* ]] || fail 'Indica una rama nueva para el ticket.'
+git check-ref-format "refs/heads/$ticket" >/dev/null
+[[ -z $(git -C "$plugin" status --porcelain) ]] || fail 'El repositorio del plugin tiene cambios locales.'
+if git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket"; then
+    fail "Ya existe la rama $ticket."
+fi
+
+export PGHOST="${PGHOST:-localhost}" PGPORT="${PGPORT:-5432}" PGUSER=adempiere
+unset PGHOSTADDR PGSERVICE
+case "$PGHOST" in
+    localhost|127.0.0.1|::1) ;;
+    *) fail 'Usa una instancia PostgreSQL local.' ;;
+esac
+export PGDATABASE="$database"
+maintenance="${PGMAINTENANCE_DB:-postgres}"
+properties="$IDEMPIERE_HOME/idempiereEnv.properties"
+runner="$IDEMPIERE_HOME/utils/RUN_ApplyPackInFromFolder.sh"
+[[ -r "$properties" && -x "$runner" ]] || fail 'Indica una distribución iDempiere configurada.'
+[[ $(property ADEMPIERE_DB_NAME "$properties") == "$database" &&
+   $(property ADEMPIERE_DB_SERVER "$properties") == "$PGHOST" &&
+   $(property ADEMPIERE_DB_PORT "$properties") == "$PGPORT" &&
+   $(property ADEMPIERE_DB_USER "$properties") == "$PGUSER" ]] ||
+    fail 'Configura iDempiere con el mismo host, puerto, usuario y base de datos del ticket.'
+
+for command in psql createdb unzip; do
+    command -v "$command" >/dev/null || fail "Falta el comando $command."
+done
+existing=$(psql -X -d "$maintenance" -Atqc "SELECT 1 FROM pg_database WHERE datname = '$database'")
+[[ -z "$existing" ]] || fail "La base $database ya existe."
+
+# Actualiza master únicamente si puede avanzar sin un merge.
+git -C "$plugin" fetch origin refs/heads/master
+git -C "$plugin" switch master
+git -C "$plugin" merge --ff-only FETCH_HEAD
+[[ $(git -C "$plugin" rev-parse HEAD) == $(git -C "$plugin" rev-parse FETCH_HEAD) ]] ||
+    fail 'master local contiene commits que no están en origin/master.'
+
+# Valida los paquetes sobre master actualizado antes de crear la rama o la base.
+packs=()
+for pack in "$@"; do
+    [[ "$pack" == /* ]] || pack="$plugin/$pack"
+    [[ "$pack" == *.zip && -f "$pack" ]] || fail "2Pack ZIP ausente: $pack"
+    unzip -tq "$pack" >/dev/null || fail "2Pack ZIP inválido: $pack"
+    packs+=("$pack")
+done
+
+git -C "$plugin" switch -c "$ticket"
+createdb --maintenance-db="$maintenance" --template=template0 --encoding=UTF8 "$database"
+trap 'printf "La base %s y la rama %s se conservan para revisar el fallo.\n" "$database" "$ticket" >&2' ERR
+psql -X -v ON_ERROR_STOP=1 --single-transaction -q -f "$project/templates/base.sql"
+psql -X -v ON_ERROR_STOP=1 -qc "ALTER DATABASE \"$database\" SET search_path TO adempiere, public"
+release=$(psql -X -Atqc 'SELECT release FROM adempiere.ad_system WHERE ad_system_id = 0')
+[[ "$release" == "$version" ]] || fail "La semilla restaurada es iDempiere $release y se esperaba $version."
+target_client=$(psql -X -Atqc "SELECT count(*) FROM adempiere.ad_client WHERE value = '$client' AND isactive = 'Y'")
+[[ "$target_client" == 1 ]] || fail "El cliente $client debe identificar un único cliente activo en $database."
+
+staging=$(mktemp -d)
+trap 'rm -rf -- "$staging"' EXIT
+for pack in "${packs[@]}"; do
+    # El cargador obtiene el cliente del segundo segmento del nombre.
+    staged="$staging/200001010001_${client}_${pack##*/}"
+    cp -- "$pack" "$staged"
+    if ! "$runner" "$staging" >"$staging/packin.log" 2>&1; then
+        cat "$staging/packin.log" >&2
+        fail "Falló la instalación de $pack en $database."
+    fi
+    cat "$staging/packin.log"
+    grep -Eq '^[[:space:]]*Error=false[[:space:]]*$' "$staging/packin.log" ||
+        fail "PackIn no confirmó la instalación de $pack en $database."
+    grep -Fq "Successful application of $staged" "$staging/packin.log" ||
+        fail "PackIn no informó que se aplicó $pack en $database."
+    rm -- "$staged"
+done
+
+printf 'Rama %s y base %s listas con %s 2Pack(s).\n' "$ticket" "$database" "${#packs[@]}"
