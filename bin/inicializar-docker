@@ -119,7 +119,13 @@ select_refs() {
     elif [[ "$mode" == sync ]]; then
         fail "No se pudo sincronizar origin de ${repo##*/}."
     else
-        printf 'Aviso: no se pudo sincronizar origin de %s. Se usarán las ramas locales.\n' "${repo##*/}" >&2
+        printf 'No se pudo sincronizar origin de %s.\n' "${repo##*/}" >&2
+        [[ -t 0 ]] || fail 'Para continuar con las ramas locales sin interacción, vuelve a ejecutar con --local.'
+        local answer
+        if ! read -r -p '¿Continuar con las ramas locales? [s/N] ' answer ||
+            [[ "$answer" != s && "$answer" != S ]]; then
+            fail 'Inicialización interrumpida.'
+        fi
         echo refs/heads
     fi
 }
@@ -191,8 +197,40 @@ done
 git -C "$plugin" worktree add -b "$ticket" "$workspace/plugin" "$master"
 cd -- "$workspace"
 export IDEMPIERE_MAJOR="$major" WEB_PORT="$port" COMPOSE_PROJECT_NAME="$environment"
-if ! docker compose up -d --wait --wait-timeout 600; then
-    docker compose logs --tail 80 >&2
+start_services() (
+    set -e
+    followers=()
+    trap 'if (( ${#followers[@]} )); then kill "${followers[@]}" 2>/dev/null || :; wait "${followers[@]}" 2>/dev/null || :; fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    printf 'Iniciando PostgreSQL y restaurando la plantilla de iDempiere %s.\n' "$release"
+    docker compose up -d postgres || exit 1
+    docker compose logs --follow postgres &
+    followers+=("$!")
+
+    printf 'Esperando a PostgreSQL para iniciar PackIn e iDempiere.\n'
+    docker compose up -d idempiere || exit 1
+    docker compose logs --follow idempiere &
+    followers+=("$!")
+
+    container=$(docker compose ps --all --quiet idempiere) || exit 1
+    [[ -n "$container" ]] || exit 1
+    deadline=$((SECONDS + 600))
+    while (( SECONDS < deadline )); do
+        state=$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$container") || exit 1
+        case "$state" in
+            'running healthy') exit 0 ;;
+            'running unhealthy'|exited*|dead*) break ;;
+        esac
+        sleep 2
+    done
+    printf 'iDempiere no llegó a estar disponible (estado: %s).\n' "$state" >&2
+    exit 1
+)
+
+if ! start_services; then
+    docker compose logs --tail 80 >&2 || :
     fail "El entorno se conservó para diagnóstico en $workspace."
 fi
 printf 'iDempiere %s listo en https://127.0.0.1:%s/webui/\n' "$release" "$port"

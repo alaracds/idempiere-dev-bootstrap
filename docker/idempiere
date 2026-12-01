@@ -7,11 +7,9 @@ for folder in /bootstrap/packin/*; do
     marker="$IDEMPIERE_HOME/.bootstrap-packin-$name"
     [[ ! -f "$marker" ]] || continue
 
-    if ! "$IDEMPIERE_HOME/utils/RUN_ApplyPackInFromFolder.sh" "$folder" > /tmp/bootstrap-packin.log 2>&1; then
-        cat /tmp/bootstrap-packin.log >&2
-        exit 1
-    fi
-    cat /tmp/bootstrap-packin.log
+    printf 'Aplicando 2Pack: %s\n' "$folder/"*.zip
+    "$IDEMPIERE_HOME/utils/RUN_ApplyPackInFromFolder.sh" "$folder" 2>&1 |
+        tee /tmp/bootstrap-packin.log
     grep -Eq '^[[:space:]]*Error=false[[:space:]]*$' /tmp/bootstrap-packin.log
     grep -Fq "Successful application of $folder/" /tmp/bootstrap-packin.log
     touch "$marker"
