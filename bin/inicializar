@@ -87,7 +87,7 @@ createdb --maintenance-db="$maintenance" --template=template0 --encoding=UTF8 "$
 trap 'printf "La base %s y la rama %s se conservan para revisar el fallo.\n" "$database" "$ticket" >&2' ERR
 psql -X -v ON_ERROR_STOP=1 --single-transaction -q -f "$project/templates/base.sql"
 psql -X -v ON_ERROR_STOP=1 -qc "ALTER DATABASE \"$database\" SET search_path TO adempiere, public"
-release=$(psql -X -Atqc 'SELECT release FROM adempiere.ad_system WHERE ad_system_id = 0')
+release=$(psql -X -Atqc 'SELECT releaseno FROM adempiere.ad_system WHERE ad_system_id = 0')
 [[ "$release" == "$version" ]] || fail "La semilla restaurada es iDempiere $release y se esperaba $version."
 target_client=$(psql -X -Atqc "SELECT count(*) FROM adempiere.ad_client WHERE value = '$client' AND isactive = 'Y'")
 [[ "$target_client" == 1 ]] || fail "El cliente $client debe identificar un único cliente activo en $database."
