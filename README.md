@@ -54,3 +54,14 @@ PostgreSQL importa la plantilla SQL en un volumen propio. La imagen oficial conf
 Abre la URL que imprime el script al quedar disponible iDempiere. Desde el directorio del entorno puedes consultar `docker compose logs`, detenerlo con `docker compose stop` y levantarlo de nuevo con `docker compose up -d`. La base vive en Docker y la interfaz HTTPS solo se publica en el equipo local.
 
 [Imagen oficial de iDempiere](https://github.com/idempiere/idempiere-docker)
+
+### Destruir un entorno
+
+Primero consulta qué se eliminará. Añade `--confirm` para ejecutar la destrucción.
+
+```bash
+bin/inicializar-docker --destroy ../plugins/com.cdsoftware.finreport ITSD-123
+bin/inicializar-docker --destroy ../plugins/com.cdsoftware.finreport ITSD-123 --confirm
+```
+
+La destrucción elimina los contenedores, la red, el volumen PostgreSQL y el directorio del entorno. La rama Git se conserva con sus commits. El comando verifica que el worktree pertenezca al plugin y a la rama indicados y se detiene si encuentra cambios, archivos sin seguimiento o archivos ignorados. Para una prueba nueva, elige un nombre de rama nuevo.
