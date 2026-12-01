@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Uso: bin/inicializar-docker [--sync] PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
+    echo 'Uso: bin/inicializar-docker [--sync | --local] PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
 }
 fail() {
     printf '%s\n' "$*" >&2
@@ -12,11 +12,11 @@ if [[ ${1:-} == --help ]]; then
     usage
     exit 0
 fi
-sync=false
-if [[ ${1:-} == --sync ]]; then
-    sync=true
-    shift
-fi
+mode=auto
+case "${1:-}" in
+    --sync) mode=sync; shift ;;
+    --local) mode=local; shift ;;
+esac
 if (( $# < 2 )); then
     usage >&2
     exit 2
@@ -64,14 +64,24 @@ fi
 [[ "$client" =~ ^[a-zA-Z0-9.-]+$ && "$client" != ALL-CLIENTS* ]] ||
     fail 'Indica el valor de búsqueda del cliente de destino.'
 
-refs=refs/heads
-if "$sync"; then
-    git -C "$plugin" fetch --no-tags origin \
-        "refs/heads/$release:refs/remotes/origin/$release" \
-        'refs/heads/master:refs/remotes/origin/master' ||
-        fail "No se pudo sincronizar origin/master y origin/$release de $bundle."
-    refs=refs/remotes/origin
-fi
+select_refs() {
+    local repo=$1
+    shift
+    if [[ "$mode" == local ]]; then
+        echo refs/heads
+    elif git -C "$repo" fetch --atomic --no-tags origin "$@" >&2; then
+        printf 'Usando ramas actualizadas de origin para %s.\n' "${repo##*/}" >&2
+        echo refs/remotes/origin
+    elif [[ "$mode" == sync ]]; then
+        fail "No se pudo sincronizar origin de ${repo##*/}."
+    else
+        printf 'Aviso: no se pudo sincronizar origin de %s. Se usarán las ramas locales.\n' "${repo##*/}" >&2
+        echo refs/heads
+    fi
+}
+
+refs=$(select_refs "$plugin" "refs/heads/$release:refs/remotes/origin/$release" \
+    'refs/heads/master:refs/remotes/origin/master')
 master=$(git -C "$plugin" rev-parse --verify --quiet "$refs/master^{commit}") ||
     fail "No existe la rama $refs/master de $bundle."
 release_commit=$(git -C "$plugin" rev-parse --verify --quiet "$refs/$release^{commit}") ||
@@ -87,12 +97,9 @@ commits=()
 for dependency in "${@:5}"; do
     repo=$(plugin_root "$dependency")
     [[ "$repo" != "$plugin" ]] || fail 'El plugin principal no puede ser su propia dependencia.'
-    if "$sync"; then
-        git -C "$repo" fetch --no-tags origin "refs/heads/$release:refs/remotes/origin/$release" ||
-            fail "No se pudo sincronizar origin/$release de ${repo##*/}."
-    fi
-    commit=$(git -C "$repo" rev-parse --verify --quiet "$refs/$release^{commit}") ||
-        fail "No existe la rama $refs/$release de ${repo##*/}."
+    dependency_refs=$(select_refs "$repo" "refs/heads/$release:refs/remotes/origin/$release")
+    commit=$(git -C "$repo" rev-parse --verify --quiet "$dependency_refs/$release^{commit}") ||
+        fail "No existe la rama $dependency_refs/$release de ${repo##*/}."
     check_manifest "$repo" "$commit"
     repos+=("$repo")
     commits+=("$commit")
