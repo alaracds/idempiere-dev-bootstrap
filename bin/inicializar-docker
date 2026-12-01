@@ -165,18 +165,73 @@ git -C "$plugin" merge-base --is-ancestor "$release_commit" "$master" ||
 check_manifest "$plugin" "$release_commit"
 check_manifest "$plugin" "$master"
 
+required_bundles() {
+    git -C "$1" show "$2:${1##*/}/META-INF/MANIFEST.MF" |
+        awk '
+            { sub(/\r$/, "") }
+            /^Require-Bundle: / { header = substr($0, 17); reading = 1; next }
+            reading && /^ / { header = header substr($0, 2); next }
+            reading { reading = 0 }
+            END {
+                gsub(/"[^"]*"/, "", header)
+                count = split(header, clauses, ",")
+                for (i = 1; i <= count; i++) {
+                    if (clauses[i] ~ /resolution[[:space:]]*:=[[:space:]]*optional/) continue
+                    split(clauses[i], attributes, ";")
+                    name = attributes[1]
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+                    if (name ~ /^com[.]cdsoftware[.][[:alnum:]_.-]+$/) print name
+                }
+            }
+        '
+}
+
 repos=()
 commits=()
+declare -A explicit_repos=() visiting=() resolved=()
 for dependency in "${@:5}"; do
     repo=$(plugin_root "$dependency")
     [[ "$repo" != "$plugin" ]] || fail 'El plugin principal no puede ser su propia dependencia.'
+    explicit_repos["${repo##*/}"]=$repo
+done
+
+resolve_dependency() {
+    local repo=$1 dependency_refs commit
+    local name=${repo##*/}
+    [[ -z ${resolved[$name]:-} ]] || return 0
+    [[ -z ${visiting[$name]:-} ]] || fail "Dependencia circular: $name."
+    visiting[$name]=1
     dependency_refs=$(select_refs "$repo" "refs/heads/$release:refs/remotes/origin/$release")
     commit=$(git -C "$repo" rev-parse --verify --quiet "$dependency_refs/$release^{commit}") ||
-        fail "No existe la rama $dependency_refs/$release de ${repo##*/}."
+        fail "No existe la rama $dependency_refs/$release de $name."
     check_manifest "$repo" "$commit"
+    resolve_required_bundles "$repo" "$commit"
     repos+=("$repo")
     commits+=("$commit")
+    resolved[$name]=1
+    unset 'visiting[$name]'
+}
+
+resolve_required_bundles() {
+    local repo=$1 commit=$2 declared name required_repo
+    declared=$(required_bundles "$repo" "$commit")
+    [[ -n "$declared" ]] || return 0
+    while IFS= read -r name; do
+        required_repo=${explicit_repos[$name]:-"${plugin%/*}/$name"}
+        [[ -d "$required_repo" ]] ||
+            fail "${repo##*/} requiere $name en Require-Bundle. Clona $name junto al plugin o indica su ruta como plugin previo."
+        required_repo=$(plugin_root "$required_repo")
+        printf 'Dependencia declarada: %s requiere %s.\n' "${repo##*/}" "$name"
+        resolve_dependency "$required_repo"
+    done <<< "$declared"
+}
+
+visiting[$bundle]=1
+for dependency in "${@:5}"; do
+    repo=$(plugin_root "$dependency")
+    resolve_dependency "$repo"
 done
+resolve_required_bundles "$plugin" "$master"
 repos+=("$plugin")
 commits+=("$master")
 
