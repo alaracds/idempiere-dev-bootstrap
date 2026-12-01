@@ -3881,8 +3881,7 @@ ALTER FUNCTION adempiere.update_sequences() OWNER TO adempiere;
 CREATE OPERATOR adempiere.+ (
     FUNCTION = adempiere.adddays,
     LEFTARG = interval,
-    RIGHTARG = numeric,
-    COMMUTATOR = OPERATOR(adempiere.-)
+    RIGHTARG = numeric
 );
 
 
@@ -3932,7 +3931,6 @@ ALTER OPERATOR adempiere.- (timestamp with time zone, numeric) OWNER TO adempier
 
 SET default_tablespace = '';
 
-SET default_with_oids = false;
 
 --
 -- Name: a_asset; Type: TABLE; Schema: adempiere; Owner: adempiere
