@@ -41,10 +41,21 @@ plugin_root() {
     printf '%s\n' "$path"
 }
 
+symbolic_name() {
+    awk -F '[:;]' '/^Bundle-SymbolicName:/ {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+        print $2
+        exit
+    }'
+}
+
 check_manifest() {
-    local repo=$1 commit=$2 bundle_id=${1##*/} manifest bundle_version
-    manifest=$(git -C "$repo" show "$commit:$bundle_id/META-INF/MANIFEST.MF") ||
+    local repo=$1 commit=$2 bundle_id=${3:-${1##*/}} manifest bundle_version
+    local manifest_path=${4:-$bundle_id/META-INF/MANIFEST.MF}
+    manifest=$(git -C "$repo" show "$commit:$manifest_path") ||
         fail "No se encontró el manifiesto de $bundle_id en $commit."
+    [[ $(symbolic_name <<< "$manifest") == "$bundle_id" ]] ||
+        fail "El manifiesto $manifest_path en $commit no declara $bundle_id."
     bundle_version=$(awk -F ': ' '$1 == "Bundle-Version" { sub(/\r$/, "", $2); print $2 }' <<< "$manifest")
     [[ "$bundle_version" == "$release" || "$bundle_version" == "$release".* ]] ||
         fail "Bundle-Version $bundle_version de $bundle_id en $commit no coincide con $release."
@@ -199,13 +210,14 @@ check_manifest "$plugin" "$release_commit"
 check_manifest "$plugin" "$master"
 
 required_bundles() {
-    git -C "$1" show "$2:${1##*/}/META-INF/MANIFEST.MF" |
+    git -C "$1" show "$2:$3" |
         awk '
             { sub(/\r$/, "") }
             /^Require-Bundle: / { header = substr($0, 17); reading = 1; next }
             reading && /^ / { header = header substr($0, 2); next }
             reading { reading = 0 }
             END {
+                gsub(/"optional"/, "optional", header)
                 gsub(/"[^"]*"/, "", header)
                 count = split(header, clauses, ",")
                 for (i = 1; i <= count; i++) {
@@ -213,62 +225,107 @@ required_bundles() {
                     split(clauses[i], attributes, ";")
                     name = attributes[1]
                     gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
-                    if (name ~ /^com[.]cdsoftware[.][[:alnum:]_.-]+$/) print name
+                    if (name ~ /^[[:alnum:]_.-]+$/) print name
                 }
             }
         '
 }
 
+docker compose version >/dev/null
+docker info --format '{{.ServerVersion}}' >/dev/null
+platform=$(docker run --rm --network none --entrypoint /bin/sh "idempiereofficial/idempiere:$major-release" -c '
+    for jar in "$IDEMPIERE_HOME"/plugins/*.jar; do
+        unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null |
+            awk -F "[:;]" "/^Bundle-SymbolicName:/ { gsub(/^[[:space:]]+|[[:space:]]+$/, \$2); print \$2; exit }"
+    done
+') || fail "No se pudieron identificar los bundles de la imagen de iDempiere $major."
+[[ -n "$platform" ]] || fail 'La imagen no devolvió su inventario de bundles.'
+declare -A platform_bundles=()
+while IFS= read -r name; do
+    [[ -z "$name" ]] || platform_bundles[$name]=1
+done <<< "$platform"
+
 repos=()
 commits=()
-declare -A explicit_repos=() visiting=() resolved=()
+module_manifests=()
+explicit=()
+declare -A bundle_repos=() bundle_manifests=() ambiguous=()
+declare -A visiting=() resolved=() dependency_commits=()
+
+index_bundles() {
+    local repo=$1 file name
+    for file in "$repo"/META-INF/MANIFEST.MF "$repo"/*/META-INF/MANIFEST.MF; do
+        [[ -f "$file" ]] || continue
+        name=$(symbolic_name < "$file")
+        [[ "$name" =~ ^[[:alnum:]_.-]+$ ]] || continue
+        if [[ -n ${bundle_manifests[$name]:-} && ${bundle_repos[$name]}/${bundle_manifests[$name]} != "$file" ]]; then
+            ambiguous[$name]=1
+        fi
+        bundle_repos[$name]=$repo
+        bundle_manifests[$name]=${file#"$repo/"}
+    done
+}
+
+for repo in "${plugin%/*}"/*; do
+    [[ -e "$repo/.git" && -d "$repo" ]] || continue
+    index_bundles "$(cd -- "$repo" && pwd -P)"
+done
 for dependency in "${@:5}"; do
     repo=$(plugin_root "$dependency")
     [[ "$repo" != "$plugin" ]] || fail 'El plugin principal no puede ser su propia dependencia.'
-    explicit_repos["${repo##*/}"]=$repo
+    index_bundles "$repo"
+    if [[ -f "$repo/${repo##*/}/META-INF/MANIFEST.MF" ]]; then
+        explicit+=("$(symbolic_name < "$repo/${repo##*/}/META-INF/MANIFEST.MF")")
+    fi
 done
 
 resolve_dependency() {
-    local repo=$1 dependency_refs commit
-    local name=${repo##*/}
+    local name=$1 repo manifest dependency_refs commit
     [[ -z ${resolved[$name]:-} ]] || return 0
     [[ -z ${visiting[$name]:-} ]] || fail "Dependencia circular: $name."
+    [[ -z ${ambiguous[$name]:-} ]] || fail "Hay varios manifiestos que declaran $name."
+    repo=${bundle_repos[$name]}
+    manifest=${bundle_manifests[$name]}
     visiting[$name]=1
-    dependency_refs=$(select_refs "$repo" "refs/heads/$release:refs/remotes/origin/$release")
-    commit=$(git -C "$repo" rev-parse --verify --quiet "$dependency_refs/$release^{commit}") ||
-        fail "No existe la rama $dependency_refs/$release de $name."
-    check_manifest "$repo" "$commit"
-    resolve_required_bundles "$repo" "$commit"
+    if [[ -z ${dependency_commits[$repo]:-} ]]; then
+        dependency_refs=$(select_refs "$repo" "refs/heads/$release:refs/remotes/origin/$release")
+        commit=$(git -C "$repo" rev-parse --verify --quiet "$dependency_refs/$release^{commit}") ||
+            fail "No existe la rama $dependency_refs/$release de ${repo##*/}."
+        dependency_commits[$repo]=$commit
+    fi
+    commit=${dependency_commits[$repo]}
+    check_manifest "$repo" "$commit" "$name" "$manifest"
+    resolve_required_bundles "$repo" "$commit" "$manifest"
     repos+=("$repo")
     commits+=("$commit")
+    module_manifests+=("$manifest")
     resolved[$name]=1
     unset 'visiting[$name]'
 }
 
 resolve_required_bundles() {
-    local repo=$1 commit=$2 declared name required_repo
+    local repo=$1 commit=$2 manifest=$3 declared name
     local -a names
-    declared=$(required_bundles "$repo" "$commit")
+    declared=$(required_bundles "$repo" "$commit" "$manifest")
     [[ -n "$declared" ]] || return 0
     mapfile -t names <<< "$declared"
     for name in "${names[@]}"; do
-        required_repo=${explicit_repos[$name]:-"${plugin%/*}/$name"}
-        [[ -d "$required_repo" ]] ||
-            fail "${repo##*/} requiere $name en Require-Bundle. Clona $name junto al plugin o indica su ruta como plugin previo."
-        required_repo=$(plugin_root "$required_repo")
-        printf 'Dependencia declarada: %s requiere %s.\n' "${repo##*/}" "$name"
-        resolve_dependency "$required_repo"
+        [[ -z ${platform_bundles[$name]:-} ]] || continue
+        [[ -n ${bundle_repos[$name]:-} ]] ||
+            fail "$manifest requiere $name. El bundle no está en la imagen de iDempiere ni en los repositorios disponibles."
+        printf 'Dependencia declarada: %s requiere %s (repositorio %s).\n'             "${manifest%/META-INF/MANIFEST.MF}" "$name" "${bundle_repos[$name]##*/}"
+        resolve_dependency "$name"
     done
 }
 
 visiting[$bundle]=1
-for dependency in "${@:5}"; do
-    repo=$(plugin_root "$dependency")
-    resolve_dependency "$repo"
+for name in "${explicit[@]}"; do
+    resolve_dependency "$name"
 done
-resolve_required_bundles "$plugin" "$master"
+resolve_required_bundles "$plugin" "$master" "$bundle/META-INF/MANIFEST.MF"
 repos+=("$plugin")
 commits+=("$master")
+module_manifests+=("$bundle/META-INF/MANIFEST.MF")
 
 pack_repos=()
 pack_commits=()
@@ -276,9 +333,14 @@ pack_paths=()
 for index in "${!repos[@]}"; do
     repo=${repos[index]}
     commit=${commits[index]}
-    paths=$(git -C "$repo" ls-tree -r --name-only "$commit" -- "${repo##*/}/META-INF" |
-        awk '/\/META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
-    [[ -n "$paths" ]] || fail "No hay 2Packs activos en ${repo##*/}/META-INF."
+    metadata=${module_manifests[index]%/MANIFEST.MF}
+    paths=$(git -C "$repo" ls-tree -r --name-only "$commit" -- "$metadata" |
+        awk '/(^|\/)META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
+    if [[ -z "$paths" ]]; then
+        [[ "$repo" != "$plugin" ]] || fail "No hay 2Packs activos en $metadata."
+        printf 'La dependencia %s no declara 2Packs activos.\n' "$metadata"
+        continue
+    fi
     while IFS= read -r path; do
         pack_repos+=("$repo")
         pack_commits+=("$commit")
@@ -286,8 +348,6 @@ for index in "${!repos[@]}"; do
     done <<< "$paths"
 done
 
-docker compose version >/dev/null
-docker info --format '{{.ServerVersion}}' >/dev/null
 mkdir -p "$project/.environments"
 mkdir "$workspace" || fail "Ya existe el entorno $workspace."
 printf 'Entorno del ticket: %s\n' "$workspace"
