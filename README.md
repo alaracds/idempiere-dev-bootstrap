@@ -45,15 +45,26 @@ bin/inicializar-docker ../plugins/com.cdsoftware.finreport ITSD-123 18443
 
 El primer argumento es la raíz del repositorio del plugin. También puedes usar su nombre si está en `../plugins`. El puerto predeterminado es `8443` y el cuarto argumento permite indicar el valor de cliente, que por defecto es `SYSTEM`.
 
-El inicializador lee `Require-Bundle` del commit que va a probar y carga primero los 2Packs de los bundles obligatorios externos, incluidas sus dependencias transitivas. Busca los módulos por `Bundle-SymbolicName` en los repositorios junto al plugin principal, incluso si el repositorio tiene otro nombre o varios módulos. Puedes indicar otra ruta como plugin previo. El inicializador identifica los bundles incluidos en la imagen de iDempiere y carga los 2Packs de los módulos externos requeridos. Los JAR externos no se instalan en OSGi. Si PackIn detecta una dependencia ausente, el inicializador muestra el error, sale con un código distinto de cero y detiene el arranque de iDempiere. Para probar una composición elegida de antemano, puedes indicar plugins previos después del cliente. Para cada dependencia se usa la rama de release exacta de la plantilla.
+El inicializador lee `Require-Bundle` del commit que va a probar y carga primero los 2Packs de los bundles obligatorios externos, incluidas sus dependencias transitivas. Busca los módulos por `Bundle-SymbolicName` en los repositorios junto al plugin principal, incluso si el repositorio tiene otro nombre o varios módulos. Puedes indicar otra ruta como plugin previo. El inicializador identifica los bundles incluidos en la imagen de iDempiere y carga los 2Packs de los módulos externos requeridos. Con `--bundles` también se instalan los JAR externos en OSGi. Si PackIn detecta una dependencia ausente, el inicializador muestra el error, sale con un código distinto de cero y detiene el arranque de iDempiere. Para probar una composición elegida de antemano, puedes indicar plugins previos después del cliente. Para cada dependencia se usa la rama de release exacta de la plantilla.
 
 Por defecto el script intenta actualizar las referencias de `origin`. Si falla la sincronización de un repositorio, pregunta si quieres continuar con sus ramas locales. Enter cancela. Para una ejecución sin terminal, elige `--local` si quieres omitir el remoto. Comprueba que exista la rama con la versión exacta de la plantilla, por ejemplo `12.0.0`, que esté incorporada en `master` y que el `Bundle-Version` de ambos commits coincida. Crea la rama del ticket desde el commit de `master` en un worktree aparte. Los cambios sin commit del clon original quedan fuera de la prueba. Usa `--sync` para exigir que la sincronización tenga éxito o `--local` para usar directamente las ramas locales. En ambos casos se valida la compatibilidad de versión antes de arrancar Docker.
 
-PostgreSQL importa la plantilla SQL en un volumen propio. La imagen oficial configura iDempiere y ejecuta PackIn para los ZIP versionados en `META-INF` antes de iniciar la aplicación. Si hay varios, se cargan en orden de versión. Durante el arranque se muestran en directo los logs de PostgreSQL y de iDempiere, incluida la salida de PackIn. Si PackIn falla, el comando informa el error y conserva el entorno y los logs. El entorno prepara los metadatos del plugin. Las funciones que ejecutan código Java requieren además instalar el bundle OSGi compilado.
+PostgreSQL importa la plantilla SQL en un volumen propio. La imagen oficial configura iDempiere y ejecuta PackIn para los ZIP versionados en `META-INF` antes de iniciar la aplicación. Si hay varios, se cargan en orden de versión. Durante el arranque se muestran en directo los logs de PostgreSQL y de iDempiere, incluida la salida de PackIn. Si PackIn falla, el comando informa el error y conserva el entorno y los logs. El entorno prepara los metadatos del plugin. Para probar las funciones Java, inicia el entorno con los bundles compilados.
 
 Abre la URL que imprime el script al quedar disponible iDempiere. Desde el directorio del entorno puedes consultar `docker compose logs`, detenerlo con `docker compose stop` y levantarlo de nuevo con `docker compose up -d`. La base vive en Docker y la interfaz HTTPS solo se publica en el equipo local.
 
 [Imagen oficial de iDempiere](https://github.com/idempiere/idempiere-docker)
+
+### Instalar el plugin Java
+
+Compila el plugin con su proceso de build y reúne en un directorio un JAR por cada bundle externo requerido, incluido el plugin principal. Usa los artefactos de la revisión que quieras probar.
+
+```bash
+bin/inicializar-docker --local --bundles /ruta/jars \
+  ../plugins/com.cdsoftware.credentialmanager prueba-java 18481
+```
+
+El inicializador comprueba el nombre simbólico y la versión de cada JAR antes de crear el entorno. Tras aplicar los 2Packs, registra los bundles en Equinox y verifica su estado. Sin `--bundles`, sigue disponible el flujo de validación de 2Packs.
 
 ### Consultar o detener un entorno
 
