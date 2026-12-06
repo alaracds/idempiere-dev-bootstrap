@@ -64,7 +64,7 @@ bin/inicializar-docker --local --bundles /ruta/jars \
   ../plugins/com.cdsoftware.credentialmanager prueba-java 18481
 ```
 
-El inicializador comprueba el nombre simbólico y la versión de cada JAR antes de crear el entorno. Tras aplicar los 2Packs, registra los bundles en Equinox y verifica su estado. Sin `--bundles`, sigue disponible el flujo de validación de 2Packs.
+El inicializador comprueba el nombre simbólico y la versión de cada JAR antes de crear el entorno. Si un JAR incluye 2Packs, estos deben coincidir con los de la revisión seleccionada. Tras aplicar los 2Packs, registra los bundles en Equinox y verifica su estado. Sin `--bundles`, sigue disponible el flujo de validación de 2Packs.
 
 ### Consultar o detener un entorno
 
