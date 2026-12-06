@@ -11,6 +11,11 @@ if [[ ${1:-} == --verify-bundles ]]; then
         echo 'No se pudo consultar el estado de los bundles en Equinox.' >&2
         exit 1
     fi
+    # Equinox waits for terminal-type negotiation before processing commands.
+    IFS= read -r -N 12 -t 3 negotiation <&3 || exit 1
+    printf '\377\375\001\377\375\003\377\373\037\377\373\030\377\372\037\000\120\000\030\377\360' >&3
+    IFS= read -r -N 6 -t 3 negotiation <&3 || exit 1
+    printf '\377\372\030\000xterm\377\360' >&3
     printf 'ss\r\n' >&3
     deadline=$((SECONDS + 10))
     while (( ${#pending[@]} && SECONDS < deadline )) && IFS= read -r -t 2 line <&3; do

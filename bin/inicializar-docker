@@ -371,6 +371,20 @@ for index in "${!repos[@]}"; do
     metadata=${module_manifests[index]%/MANIFEST.MF}
     paths=$(git -C "$repo" ls-tree -r --name-only "$commit" -- "$metadata" |
         awk '/(^|\/)META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
+    if [[ -n "$bundle_dir" ]]; then
+        name=${expected_bundles[index]}
+        jar=${bundle_jars[$name]}
+        embedded=$(unzip -Z1 "$jar" | awk '/^META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort)
+        if [[ -n "$embedded" ]]; then
+            source_packs=$(printf '%s\n' "$paths" | awk -F / 'NF { print "META-INF/" $NF }' | LC_ALL=C sort)
+            [[ "$embedded" == "$source_packs" ]] ||
+                fail "Los 2Packs del JAR de $name difieren de la revisión seleccionada. Usa el JAR compilado de esa revisión."
+            while IFS= read -r path; do
+                git -C "$repo" show "$commit:$path" | cmp -s - <(unzip -p "$jar" "META-INF/${path##*/}") ||
+                    fail "El 2Pack ${path##*/} del JAR de $name difiere de la revisión seleccionada."
+            done <<< "$paths"
+        fi
+    fi
     if [[ -z "$paths" ]]; then
         [[ "$repo" != "$plugin" ]] || fail "No hay 2Packs activos en $metadata."
         printf 'La dependencia %s no declara 2Packs activos.\n' "$metadata"
