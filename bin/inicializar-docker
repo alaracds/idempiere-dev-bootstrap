@@ -350,6 +350,10 @@ mkdir -p "$project/.environments"
 mkdir "$workspace" || fail "Ya existe el entorno $workspace."
 printf 'Entorno del ticket: %s\n' "$workspace"
 cp -- "$project/docker/"{compose.yaml,init-db.sh,idempiere} "$project/templates/base.sql" "$workspace/"
+# The containers run with different UIDs from the user staging these mounts.
+chmod 755 "$workspace/"{init-db.sh,idempiere}
+chmod 644 "$workspace/base.sql"
+mkdir -m 755 "$workspace/packin"
 printf 'IDEMPIERE_MAJOR=%s\nWEB_PORT=%s\n' "$major" "$port" > "$workspace/.env"
 
 sequence=0
@@ -358,11 +362,12 @@ for index in "${!pack_paths[@]}"; do
     sequence=$((sequence + 1))
     printf -v folder '%06d' "$sequence"
     target="$workspace/packin/$folder"
-    mkdir -p "$target"
+    mkdir -m 755 "$target"
     archive="$target/200001010001_${client}_${path##*/}"
     git -C "${pack_repos[index]}" show "${pack_commits[index]}:$path" > "$archive"
     unzip -tq "$archive" >/dev/null || fail "ZIP inválido: $path"
     printf '%s · %s\n' "${pack_repos[index]##*/}" "$path" > "$target/source"
+    chmod 644 "$archive" "$target/source"
     printf '2Pack %s\n' "$path"
 done
 
