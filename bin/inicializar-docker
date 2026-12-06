@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Uso: bin/inicializar-docker [--sync | --local] PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
+    echo 'Uso: bin/inicializar-docker [--sync | --local] [--bundles DIRECTORIO] PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
     echo '     bin/inicializar-docker (--status | --stop) PLUGIN RAMA_TICKET'
     echo '     bin/inicializar-docker --destroy PLUGIN RAMA_TICKET [--confirm]'
     echo '     bin/inicializar-docker --delete-branch PLUGIN RAMA_TICKET [--confirm]'
@@ -16,14 +16,23 @@ if [[ ${1:-} == --help ]]; then
     exit 0
 fi
 mode=auto
-case "${1:-}" in
-    --sync) mode=sync; shift ;;
-    --local) mode=local; shift ;;
-    --status) mode=status; shift ;;
-    --stop) mode=stop; shift ;;
-    --destroy) mode=destroy; shift ;;
-    --delete-branch) mode=delete-branch; shift ;;
-esac
+bundle_dir=
+while (( $# )); do
+    case "$1" in
+        --sync) mode=sync; shift ;;
+        --local) mode=local; shift ;;
+        --bundles)
+            [[ -d ${2:-} ]] || fail 'Indica un directorio de JAR compilados después de --bundles.'
+            bundle_dir=$(cd -- "$2" && pwd -P)
+            shift 2
+            ;;
+        --status) mode=status; shift; break ;;
+        --stop) mode=stop; shift; break ;;
+        --destroy) mode=destroy; shift; break ;;
+        --delete-branch) mode=delete-branch; shift; break ;;
+        *) break ;;
+    esac
+done
 if (( $# < 2 )); then
     usage >&2
     exit 2
@@ -45,7 +54,6 @@ symbolic_name() {
     awk -F '[:;]' '/^Bundle-SymbolicName:/ {
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
         print $2
-        exit
     }'
 }
 
@@ -325,6 +333,35 @@ repos+=("$plugin")
 commits+=("$master")
 module_manifests+=("$bundle/META-INF/MANIFEST.MF")
 
+declare -A bundle_jars=() bundle_versions=()
+expected_bundles=()
+if [[ -n "$bundle_dir" ]]; then
+    for index in "${!repos[@]}"; do
+        expected=$(git -C "${repos[index]}" show "${commits[index]}:${module_manifests[index]}" | symbolic_name)
+        [[ "$expected" =~ ^[[:alnum:]_.-]+$ ]] || fail 'Nombre simbólico de bundle inválido.'
+        expected_bundles+=("$expected")
+    done
+    for jar in "$bundle_dir"/*.jar; do
+        [[ -f "$jar" ]] || continue
+        manifest=$(unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null) || continue
+        name=$(symbolic_name <<< "$manifest")
+        for expected in "${expected_bundles[@]}"; do
+            [[ "$name" == "$expected" ]] || continue
+            [[ -z ${bundle_jars[$name]:-} ]] || fail "Hay más de un JAR para $name en $bundle_dir."
+            version=$(awk '/^Bundle-Version:/ { sub(/^[^:]+:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }' <<< "$manifest")
+            [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+([.][a-zA-Z0-9_-]+)?$ &&
+                ( "$version" == "$release" || "$version" == "$release".* ) ]] ||
+                fail "El JAR de $name tiene versión $version. Se esperaba $release."
+            bundle_jars[$name]=$jar
+            bundle_versions[$name]=$version
+            break
+        done
+    done
+    for name in "${expected_bundles[@]}"; do
+        [[ -n ${bundle_jars[$name]:-} ]] || fail "Falta el JAR compilado de $name en $bundle_dir."
+    done
+fi
+
 pack_repos=()
 pack_commits=()
 pack_paths=()
@@ -354,6 +391,17 @@ cp -- "$project/docker/"{compose.yaml,init-db.sh,idempiere} "$project/templates/
 chmod 755 "$workspace/"{init-db.sh,idempiere}
 chmod 644 "$workspace/base.sql"
 mkdir -m 755 "$workspace/packin"
+mkdir -m 755 "$workspace/bundles"
+if [[ -n "$bundle_dir" ]]; then
+    for name in "${expected_bundles[@]}"; do
+        version=${bundle_versions[$name]}
+        jar="$name-$version.jar"
+        cp -- "${bundle_jars[$name]}" "$workspace/bundles/$jar"
+        chmod 644 "$workspace/bundles/$jar"
+        printf '%s,%s,file:/bootstrap/bundles/%s,4,true\n' "$name" "$version" "$jar" >> "$workspace/bundles/entries"
+    done
+    chmod 644 "$workspace/bundles/entries"
+fi
 printf 'IDEMPIERE_MAJOR=%s\nWEB_PORT=%s\n' "$major" "$port" > "$workspace/.env"
 
 sequence=0
@@ -405,7 +453,12 @@ start_services() (
     while (( SECONDS < deadline )); do
         state=$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$container") || exit 1
         case "$state" in
-            'running healthy') exit 0 ;;
+            'running healthy')
+                if [[ -n "$bundle_dir" ]]; then
+                    docker exec "$container" /bootstrap/bin/idempiere --verify-bundles || exit 1
+                fi
+                exit 0
+                ;;
             'running unhealthy'|exited*|dead*) break ;;
         esac
         sleep 2
