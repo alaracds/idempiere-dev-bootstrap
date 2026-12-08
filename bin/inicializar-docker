@@ -2,9 +2,9 @@
 set -euo pipefail
 
 usage() {
-    echo 'Uso: bin/inicializar-docker [--sync | --local] [--bundles DIRECTORIO] PLUGIN RAMA_TICKET [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
+    echo 'Uso: bin/inicializar-docker [--sync | --local] [--current] [--bundles DIRECTORIO | --packs-only] PLUGIN RAMA [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
     echo '     bin/inicializar-docker (--status | --stop) PLUGIN RAMA_TICKET'
-    echo '     bin/inicializar-docker --destroy PLUGIN RAMA_TICKET [--confirm]'
+    echo '     bin/inicializar-docker --destroy PLUGIN RAMA [--keep-branch] [--confirm]'
     echo '     bin/inicializar-docker --delete-branch PLUGIN RAMA_TICKET [--confirm]'
 }
 fail() {
@@ -17,8 +17,12 @@ if [[ ${1:-} == --help ]]; then
 fi
 mode=auto
 bundle_dir=
+current=false
+packs_only=false
 while (( $# )); do
     case "$1" in
+        --current) current=true; shift ;;
+        --packs-only) packs_only=true; shift ;;
         --sync) mode=sync; shift ;;
         --local) mode=local; shift ;;
         --bundles)
@@ -76,6 +80,7 @@ ticket=$2
 git check-ref-format "refs/heads/$ticket" >/dev/null
 environment=$(printf '%s-%s' "$bundle" "$ticket" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')
 workspace="$project/.environments/$environment"
+common_dir=$(git -C "$plugin" rev-parse --path-format=absolute --git-common-dir)
 
 confirm_removal() {
     local question=$1 confirmation=${2:-} answer
@@ -85,6 +90,17 @@ confirm_removal() {
         [[ "$answer" != s && "$answer" != S ]]; then
         echo 'Eliminación cancelada.'
         return 1
+    fi
+}
+
+delete_ticket_branch() {
+    local -a delete_config=()
+    if git -C "$plugin" merge-base --is-ancestor "refs/heads/$ticket" refs/remotes/origin/master 2>/dev/null; then
+        # Use the fetched master as the integration check without changing either local branch.
+        delete_config=(-c "branch.$ticket.remote=origin" -c "branch.$ticket.merge=refs/heads/master")
+    fi
+    if ! git -C "$plugin" "${delete_config[@]}" branch -d -- "$ticket"; then
+        fail "No se pudo eliminar $ticket de forma segura. Revisa los commits pendientes de integrar y los worktrees que usan esa rama."
     fi
 }
 
@@ -99,14 +115,7 @@ if [[ "$mode" == delete-branch ]]; then
     git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket" ||
         fail "No existe la rama local $ticket en $bundle."
     confirm_removal "¿Eliminar la rama local $ticket de $bundle?" "${3:-}" || exit 0
-    delete_config=()
-    if git -C "$plugin" merge-base --is-ancestor "refs/heads/$ticket" refs/remotes/origin/master 2>/dev/null; then
-        # Use the fetched master as the integration check without changing either local branch.
-        delete_config=(-c "branch.$ticket.remote=origin" -c "branch.$ticket.merge=refs/heads/master")
-    fi
-    if ! git -C "$plugin" "${delete_config[@]}" branch -d -- "$ticket"; then
-        fail "No se pudo eliminar $ticket de forma segura. Revisa los commits pendientes de integrar y los worktrees que usan esa rama."
-    fi
+    delete_ticket_branch
     exit 0
 fi
 
@@ -122,15 +131,26 @@ environment_compose() {
         --env-file "$workspace/.env" -f "$workspace/compose.yaml" "$@"
 }
 
-if [[ "$mode" == status || "$mode" == stop ]]; then
-    (( $# == 2 )) || fail "Usa --$mode PLUGIN RAMA_TICKET."
-    require_environment
-    if [[ -d "$workspace/plugin" ]]; then
-        [[ $(git -C "$workspace/plugin" symbolic-ref -q HEAD) == "refs/heads/$ticket" &&
-           $(git -C "$workspace/plugin" rev-parse --path-format=absolute --git-common-dir) == \
-           "$(git -C "$plugin" rev-parse --path-format=absolute --git-common-dir)" ]] ||
+check_environment_identity() {
+    worktree="$workspace/plugin"
+    borrowed=false
+    if [[ -f "$workspace/current-branch" && ! -L "$workspace/current-branch" ]]; then
+        [[ $(cat "$workspace/current-branch") == "$(printf '%s\n%s' "$common_dir" "$ticket")" ]] ||
             fail 'El entorno corresponde a otro repositorio o rama.'
+        borrowed=true
+        return
     fi
+    [[ -d "$worktree" && ! -L "$worktree" && -f "$worktree/.git" && ! -L "$worktree/.git" ]] ||
+        fail "No se encontró un árbol de trabajo válido en $worktree."
+    [[ $(git -C "$worktree" symbolic-ref -q HEAD) == "refs/heads/$ticket" &&
+       $(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir) == "$common_dir" ]] ||
+        fail 'El entorno corresponde a otro repositorio o rama.'
+}
+
+if [[ "$mode" == status || "$mode" == stop ]]; then
+    (( $# == 2 )) || fail "Usa --$mode PLUGIN RAMA."
+    require_environment
+    check_environment_identity
     if [[ "$mode" == status ]]; then
         environment_compose ps --all
     else
@@ -140,29 +160,54 @@ if [[ "$mode" == status || "$mode" == stop ]]; then
 fi
 
 if [[ "$mode" == destroy ]]; then
-    (( $# == 2 )) || { [[ $# == 3 && $3 == --confirm ]] || fail 'Usa --destroy PLUGIN RAMA_TICKET [--confirm].'; }
+    keep=false
+    confirmation=
+    for option in "${@:3}"; do
+        case "$option" in
+            --keep-branch) keep=true ;;
+            --confirm) confirmation=--confirm ;;
+            *) fail 'Usa --destroy PLUGIN RAMA [--keep-branch] [--confirm].' ;;
+        esac
+    done
     require_environment
-
-    worktree="$workspace/plugin"
-    if [[ -e "$worktree" || -L "$worktree" ]]; then
-        [[ -d "$worktree" && ! -L "$worktree" && -f "$worktree/.git" && ! -L "$worktree/.git" ]] ||
-            fail "El árbol de trabajo no es válido: $worktree."
-        [[ $(git -C "$worktree" rev-parse --show-toplevel) == "$worktree" &&
-           $(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir) == \
-           "$(git -C "$plugin" rev-parse --path-format=absolute --git-common-dir)" &&
-           $(git -C "$worktree" symbolic-ref -q HEAD) == "refs/heads/$ticket" ]] ||
-            fail 'El árbol de trabajo no corresponde al repositorio y la rama indicados.'
+    check_environment_identity
+    if "$borrowed"; then
+        keep=true
+    else
         changes=$(git -C "$worktree" status --porcelain --untracked-files=all --ignored)
         [[ -z "$changes" ]] || fail "El árbol de trabajo contiene cambios o archivos locales: $worktree."
-    else
-        fail "No se encontró el árbol de trabajo del entorno: $worktree."
+    fi
+    if [[ "$ticket" == master || "$ticket" == main || "$ticket" == release-* ||
+          "$ticket" =~ ^[0-9]+([.][0-9]+)+$ ]]; then
+        keep=true
+    fi
+    if ! "$keep" &&
+       ! git -C "$plugin" merge-base --is-ancestor "refs/heads/$ticket" refs/remotes/origin/master 2>/dev/null &&
+       ! git -C "$plugin" merge-base --is-ancestor "refs/heads/$ticket" HEAD; then
+        fail "La rama $ticket tiene commits pendientes o no se pudo verificar su integración. Usa --keep-branch para retirar solo el entorno."
     fi
 
-    printf 'Entorno: %s\nSe eliminarán los contenedores, la red, el volumen PostgreSQL, los logs y los archivos de este entorno.\nSe conservará la rama Git %s.\n' "$workspace" "$ticket"
-    confirm_removal "¿Eliminar el entorno $environment y su base de datos?" "${3:-}" || exit 0
-    environment_compose down --volumes
-    git -C "$plugin" worktree remove "$worktree"
+    printf 'Entorno: %s\nSe eliminarán los contenedores, la red, el volumen PostgreSQL, los logs y los archivos de este entorno.\n' "$workspace"
+    if "$keep"; then
+        printf 'Se conservará la rama Git %s.\n' "$ticket"
+    else
+        printf 'También se eliminará la rama Git %s.\n' "$ticket"
+    fi
+    confirm_removal "¿Eliminar el entorno $environment?" "$confirmation" || exit 0
+    environment_compose down --volumes --remove-orphans
+    label="label=com.docker.compose.project=$environment"
+    containers=$(docker ps -aq --filter "$label")
+    volumes=$(docker volume ls -q --filter "$label")
+    networks=$(docker network ls -q --filter "$label")
+    [[ -z "$containers$volumes$networks" ]] ||
+        fail "Docker aún registra recursos para $environment. Revisa el proyecto antes de repetir la eliminación."
+    if ! "$borrowed"; then
+        git -C "$plugin" worktree remove "$worktree"
+    fi
     rm -r -- "$workspace"
+    if ! "$keep"; then
+        delete_ticket_branch
+    fi
     printf 'Entorno eliminado: %s\n' "$environment"
     exit 0
 fi
@@ -175,9 +220,18 @@ major=$(cat "$project/templates/version")
 
 port=${3:-8443}
 client=${4:-SYSTEM}
-[[ "$ticket" != master && "$ticket" != "$release" ]] || fail 'Indica una rama nueva para el ticket.'
-if git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket"; then
-    fail "Ya existe la rama $ticket en $bundle."
+if "$current"; then
+    [[ $(git -C "$plugin" symbolic-ref --quiet --short HEAD) == "$ticket" ]] ||
+        fail "Con --current, indica la rama actualmente activa de $bundle."
+else
+    [[ "$ticket" != master && "$ticket" != main && "$ticket" != release-* &&
+       ! "$ticket" =~ ^[0-9]+([.][0-9]+)+$ ]] || fail 'Indica una rama de ticket nueva o selecciona --current.'
+    if git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket"; then
+        fail "Ya existe la rama $ticket en $bundle. Usa --current si es tu rama activa."
+    fi
+fi
+if "$packs_only" && [[ -n "$bundle_dir" ]]; then
+    fail 'Elige --bundles o --packs-only.'
 fi
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'Puerto HTTPS inválido.'
 [[ "$client" =~ ^[a-zA-Z0-9.-]+$ && "$client" != ALL-CLIENTS* ]] ||
@@ -205,16 +259,21 @@ select_refs() {
     fi
 }
 
-refs=$(select_refs "$plugin" "refs/heads/$release:refs/remotes/origin/$release" \
-    'refs/heads/master:refs/remotes/origin/master')
-master=$(git -C "$plugin" rev-parse --verify --quiet "$refs/master^{commit}") ||
-    fail "No existe la rama $refs/master de $bundle."
-release_commit=$(git -C "$plugin" rev-parse --verify --quiet "$refs/$release^{commit}") ||
-    fail "No existe la rama $refs/$release de $bundle."
-git -C "$plugin" merge-base --is-ancestor "$release_commit" "$master" ||
-    fail "$refs/master no incluye $refs/$release de $bundle."
+if "$current"; then
+    master=$(git -C "$plugin" rev-parse --verify 'HEAD^{commit}')
+    printf 'Usando el commit local %s de %s.\n' "$master" "$ticket"
+else
+    refs=$(select_refs "$plugin" "refs/heads/$release:refs/remotes/origin/$release" \
+        'refs/heads/master:refs/remotes/origin/master')
+    master=$(git -C "$plugin" rev-parse --verify --quiet "$refs/master^{commit}") ||
+        fail "No existe la rama $refs/master de $bundle."
+    release_commit=$(git -C "$plugin" rev-parse --verify --quiet "$refs/$release^{commit}") ||
+        fail "No existe la rama $refs/$release de $bundle."
+    git -C "$plugin" merge-base --is-ancestor "$release_commit" "$master" ||
+        fail "$refs/master no incluye $refs/$release de $bundle."
 
-check_manifest "$plugin" "$release_commit"
+    check_manifest "$plugin" "$release_commit"
+fi
 check_manifest "$plugin" "$master"
 
 required_bundles() {
@@ -335,30 +394,35 @@ module_manifests+=("$bundle/META-INF/MANIFEST.MF")
 
 declare -A bundle_jars=() bundle_versions=()
 expected_bundles=()
-if [[ -n "$bundle_dir" ]]; then
+if ! "$packs_only"; then
     for index in "${!repos[@]}"; do
         expected=$(git -C "${repos[index]}" show "${commits[index]}:${module_manifests[index]}" | symbolic_name)
         [[ "$expected" =~ ^[[:alnum:]_.-]+$ ]] || fail 'Nombre simbólico de bundle inválido.'
         expected_bundles+=("$expected")
     done
-    for jar in "$bundle_dir"/*.jar; do
-        [[ -f "$jar" ]] || continue
-        manifest=$(unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null) || continue
-        name=$(symbolic_name <<< "$manifest")
-        for expected in "${expected_bundles[@]}"; do
-            [[ "$name" == "$expected" ]] || continue
-            [[ -z ${bundle_jars[$name]:-} ]] || fail "Hay más de un JAR para $name en $bundle_dir."
+    for index in "${!expected_bundles[@]}"; do
+        expected=${expected_bundles[index]}
+        target_dir="${repos[index]}/${module_manifests[index]%META-INF/MANIFEST.MF}target"
+        for jar in "${bundle_dir:-$target_dir}"/*.jar; do
+            [[ -f "$jar" && "$jar" != *-sources.jar && "$jar" != *-javadoc.jar && "$jar" != *-tests.jar ]] || continue
+            manifest=$(unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null) || continue
+            [[ $(symbolic_name <<< "$manifest") == "$expected" ]] || continue
             version=$(awk '/^Bundle-Version:/ { sub(/^[^:]+:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }' <<< "$manifest")
             [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+([.][a-zA-Z0-9_-]+)?$ &&
-                ( "$version" == "$release" || "$version" == "$release".* ) ]] ||
-                fail "El JAR de $name tiene versión $version. Se esperaba $release."
-            bundle_jars[$name]=$jar
-            bundle_versions[$name]=$version
-            break
+                ( "$version" == "$release" || "$version" == "$release".* ) ]] || continue
+            previous=${bundle_jars[$expected]:-}
+            if [[ -n "$bundle_dir" && -n "$previous" ]]; then
+                fail "Hay más de un JAR compatible para $expected en $bundle_dir."
+            fi
+            if [[ -z "$previous" || "$jar" -nt "$previous" ]]; then
+                bundle_jars[$expected]=$jar
+                bundle_versions[$expected]=$version
+            fi
         done
     done
     for name in "${expected_bundles[@]}"; do
-        [[ -n ${bundle_jars[$name]:-} ]] || fail "Falta el JAR compilado de $name en $bundle_dir."
+        [[ -n ${bundle_jars[$name]:-} ]] || fail "Falta el JAR compilado de $name en ${bundle_dir:-el target del módulo}. Compila el plugin o usa --packs-only."
+        printf 'JAR seleccionado: %s\n' "${bundle_jars[$name]}"
     done
 fi
 
@@ -371,7 +435,7 @@ for index in "${!repos[@]}"; do
     metadata=${module_manifests[index]%/MANIFEST.MF}
     paths=$(git -C "$repo" ls-tree -r --name-only "$commit" -- "$metadata" |
         awk '/(^|\/)META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
-    if [[ -n "$bundle_dir" ]]; then
+    if ! "$packs_only"; then
         name=${expected_bundles[index]}
         jar=${bundle_jars[$name]}
         embedded=$(unzip -Z1 "$jar" | awk '/^META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort)
@@ -386,7 +450,7 @@ for index in "${!repos[@]}"; do
         fi
     fi
     if [[ -z "$paths" ]]; then
-        [[ "$repo" != "$plugin" ]] || fail "No hay 2Packs activos en $metadata."
+        if "$packs_only" && [[ "$repo" == "$plugin" ]]; then fail "No hay 2Packs activos en $metadata."; fi
         printf 'La dependencia %s no declara 2Packs activos.\n' "$metadata"
         continue
     fi
@@ -406,7 +470,7 @@ chmod 755 "$workspace/"{init-db.sh,idempiere}
 chmod 644 "$workspace/base.sql"
 mkdir -m 755 "$workspace/packin"
 mkdir -m 755 "$workspace/bundles"
-if [[ -n "$bundle_dir" ]]; then
+if ! "$packs_only"; then
     for name in "${expected_bundles[@]}"; do
         version=${bundle_versions[$name]}
         jar="$name-$version.jar"
@@ -433,7 +497,11 @@ for index in "${!pack_paths[@]}"; do
     printf '2Pack %s\n' "$path"
 done
 
-git -C "$plugin" worktree add -b "$ticket" "$workspace/plugin" "$master"
+if "$current"; then
+    printf '%s\n%s\n' "$common_dir" "$ticket" > "$workspace/current-branch"
+else
+    git -C "$plugin" worktree add -b "$ticket" "$workspace/plugin" "$master"
+fi
 cd -- "$workspace"
 export IDEMPIERE_MAJOR="$major" WEB_PORT="$port" COMPOSE_PROJECT_NAME="$environment"
 start_services() (
@@ -468,7 +536,7 @@ start_services() (
         state=$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$container") || exit 1
         case "$state" in
             'running healthy')
-                if [[ -n "$bundle_dir" ]]; then
+                if ! "$packs_only"; then
                     docker exec "$container" /bootstrap/bin/idempiere --verify-bundles || exit 1
                 fi
                 exit 0

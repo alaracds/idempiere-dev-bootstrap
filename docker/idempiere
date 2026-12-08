@@ -34,6 +34,7 @@ if [[ ${1:-} == --verify-bundles ]]; then
 fi
 
 # The official entrypoint has configured the server and migrated the seed before invoking this command.
+shopt -s nullglob
 for folder in /bootstrap/packin/*; do
     name=${folder##*/}
     marker="$IDEMPIERE_HOME/.bootstrap-packin-$name"
