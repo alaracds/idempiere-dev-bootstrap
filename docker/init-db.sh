@@ -2,7 +2,7 @@
 set -euo pipefail
 
 psql -X -U postgres -v ON_ERROR_STOP=1 <<'SQL'
-CREATE ROLE adempiere LOGIN PASSWORD 'adempiere';
+CREATE ROLE adempiere LOGIN CREATEDB PASSWORD 'adempiere';
 CREATE DATABASE idempiere WITH OWNER adempiere TEMPLATE template0 ENCODING 'UTF8';
 SQL
 
