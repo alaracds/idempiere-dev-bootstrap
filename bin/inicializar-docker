@@ -126,6 +126,17 @@ require_environment() {
         fail "No se encontró un entorno válido en $workspace."
 }
 
+check_docker_owner() {
+    local containers container owner
+    containers=$(docker ps -aq --filter "label=com.docker.compose.project=$environment")
+    while IFS= read -r container; do
+        [[ -n "$container" ]] || continue
+        owner=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$container")
+        [[ "$owner" == "$workspace" ]] ||
+            fail "El proyecto Docker $environment está asociado a $owner, no a este directorio."
+    done <<< "$containers"
+}
+
 environment_compose() {
     docker compose --project-name "$environment" --project-directory "$workspace" \
         --env-file "$workspace/.env" -f "$workspace/compose.yaml" "$@"
@@ -151,6 +162,7 @@ if [[ "$mode" == status || "$mode" == stop ]]; then
     (( $# == 2 )) || fail "Usa --$mode PLUGIN RAMA."
     require_environment
     check_environment_identity
+    check_docker_owner
     if [[ "$mode" == status ]]; then
         environment_compose ps --all
     else
@@ -194,6 +206,7 @@ if [[ "$mode" == destroy ]]; then
         printf 'También se eliminará la rama Git %s.\n' "$ticket"
     fi
     confirm_removal "¿Eliminar el entorno $environment?" "$confirmation" || exit 0
+    check_docker_owner
     environment_compose down --volumes --remove-orphans
     label="label=com.docker.compose.project=$environment"
     containers=$(docker ps -aq --filter "$label")
@@ -460,6 +473,13 @@ for index in "${!repos[@]}"; do
         pack_paths+=("$path")
     done <<< "$paths"
 done
+
+project_label="label=com.docker.compose.project=$environment"
+existing_containers=$(docker ps -aq --filter "$project_label")
+existing_volumes=$(docker volume ls -q --filter "$project_label")
+existing_networks=$(docker network ls -q --filter "$project_label")
+[[ -z "$existing_containers$existing_volumes$existing_networks" ]] ||
+    fail "Docker ya tiene recursos del proyecto $environment. Usa otro nombre de entorno o retira el existente desde su carpeta original."
 
 mkdir -p "$project/.environments"
 mkdir "$workspace" || fail "Ya existe el entorno $workspace."

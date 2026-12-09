@@ -40,14 +40,17 @@ for folder in /bootstrap/packin/*; do
     marker="$IDEMPIERE_HOME/.bootstrap-packin-$name"
     [[ ! -f "$marker" ]] || continue
 
-    printf 'Aplicando 2Pack: %s\n' "$folder/"*.zip
+    archives=("$folder/"*.zip)
+    [[ ${#archives[@]} == 1 ]] || { echo "Se esperaba un solo ZIP en $folder." >&2; exit 1; }
+    printf 'Aplicando 2Pack: %s\n' "${archives[0]}"
     if [[ -f "$folder/source" ]]; then
         printf 'Origen 2Pack: %s\n' "$(cat "$folder/source")"
     fi
     if ! "$IDEMPIERE_HOME/utils/RUN_ApplyPackInFromFolder.sh" "$folder" 2>&1 |
         tee /tmp/bootstrap-packin.log ||
         ! grep -Eq '^[[:space:]]*Error=false[[:space:]]*$' /tmp/bootstrap-packin.log ||
-        ! grep -Fq "Successful application of $folder/" /tmp/bootstrap-packin.log; then
+        { ! grep -Fq "Successful application of ${archives[0]}" /tmp/bootstrap-packin.log &&
+          ! grep -Fq "${archives[0]##*/} already installed. Removing it from the list" /tmp/bootstrap-packin.log; }; then
         echo 'PackIn falló: la instalación del paquete no se confirmó.' >&2
         exit 1
     fi
@@ -56,11 +59,27 @@ done
 
 if [[ -s "$entries" ]]; then
     config="$IDEMPIERE_HOME/configuration/org.eclipse.equinox.simpleconfigurator/bundles.info"
-    staged_config=$(mktemp "${config}.XXXXXX")
-    # Refresh the entries on restart without duplicating them.
-    awk -F , '$3 !~ /^file:\/bootstrap\/bundles\//' "$config" > "$staged_config"
-    cat "$entries" >> "$staged_config"
-    mv -- "$staged_config" "$config"
+    plugins="${IDEMPIERE_PLUGINS_HOME:-$IDEMPIERE_HOME/plugins}"
+    mkdir -p -- "$plugins"
+    (
+        staged_config=$(mktemp "${config}.XXXXXX")
+        installed_entries=$(mktemp)
+        trap 'rm -f -- "$staged_config" "$installed_entries"' EXIT
+        while IFS=, read -r name version source level autostart; do
+            jar=${source#file:/bootstrap/bundles/}
+            [[ "$source" == file:/bootstrap/bundles/* && "$jar" == *.jar && "$jar" != */* ]] ||
+                { echo "Ubicación de bundle inválida: $source" >&2; exit 1; }
+            target="$plugins/${name}_${version}.jar"
+            if ! cmp -s -- "/bootstrap/bundles/$jar" "$target"; then
+                install -m 644 -- "/bootstrap/bundles/$jar" "$target"
+                printf 'JAR instalado: %s\n' "$target"
+            fi
+            printf '%s,%s,file:%s,%s,%s\n' "$name" "$version" "$target" "$level" "$autostart" >> "$installed_entries"
+        done < "$entries"
+        awk -F , 'NR==FNR { managed[$1]=1; next } !($1 in managed)' "$installed_entries" "$config" > "$staged_config"
+        cat "$installed_entries" >> "$staged_config"
+        mv -- "$staged_config" "$config"
+    )
 fi
 
 exec "$IDEMPIERE_HOME/idempiere-server.sh" "$@"
