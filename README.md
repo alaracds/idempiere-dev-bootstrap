@@ -57,15 +57,19 @@ Abre la URL que imprime el script al quedar disponible iDempiere. Desde el direc
 
 ### Instalar el plugin Java
 
-El inicializador usa el JAR compatible más reciente por fecha de modificación en `target` de cada módulo, incluido el plugin principal. Puedes indicar un directorio de artefactos con `--bundles` o usar `--packs-only` para validar únicamente el diccionario. Si el JAR contiene 2Packs, estos deben coincidir con los de la revisión seleccionada. Tras aplicar los paquetes, el inicializador instala los JAR y verifica su estado en Equinox.
+Sin artefactos explícitos, el inicializador compila el plugin principal y sus dependencias externas en un mismo reactor Tycho. Reutiliza los JAR de `.build-cache/` cuando coinciden las revisiones del plugin y sus dependencias, los insumos registrados de la plataforma y las huellas de los artefactos. La primera ejecución compila la cadena. Necesita Maven 3.9 o posterior, un JDK y el repositorio p2 compilado de iDempiere. Busca el compilador en `../../utilidades/idempiere-target-platform-plugin`, relativo al inicializador. Puedes configurar otra ruta con `IDEMPIERE_TARGET_PLATFORM_DIR` y otro checkout de iDempiere con `IDEMPIERE_REPOSITORY`.
+
+Puedes indicar un directorio de artefactos con `--bundles`, seleccionar el JAR principal con `--jar` o usar `--packs-only` para validar únicamente el diccionario. Si el JAR contiene 2Packs, estos deben coincidir con los de la revisión seleccionada. Tras aplicar los paquetes, el inicializador instala los JAR y verifica su estado en Equinox.
 
 Para levantar Docker desde la rama activa del clon:
 
 ```bash
-bin/inicializar-docker --current --local ../plugins/com.cdsoftware.credentialmanager master 18481
+bin/inicializar-docker --current --local ../plugins/com.cdsoftware.credentialmanager 18481
 ```
 
-`--current` toma el commit local de la rama indicada. Conserva el clon y la rama al destruir el entorno. Los cambios de código pueden probarse mediante el JAR compilado, siempre que sus 2Packs coincidan con los del commit seleccionado.
+`--current` detecta la rama activa del repositorio y toma su commit local. Conserva el clon y la rama al destruir el entorno. Haz commit de los cambios de código y 2Pack que quieras incluir en la compilación automática.
+
+Puedes indicar un nombre de entorno entre el plugin y el puerto, por ejemplo `--current --local ../plugins/com.cdsoftware.credentialmanager destino 18482`. Así puedes crear otro despliegue desde la misma rama activa. Para consultar, detener o destruir ese despliegue, pasa el mismo nombre, `destino`.
 
 ### Consultar o detener un entorno
 

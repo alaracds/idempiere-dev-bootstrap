@@ -3,6 +3,8 @@ set -euo pipefail
 
 usage() {
     echo 'Uso: bin/inicializar-docker [--sync | --local] [--current] [--bundles DIRECTORIO | --packs-only] PLUGIN RAMA [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
+    echo '     bin/inicializar-docker --current PLUGIN [NOMBRE_ENTORNO] [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
+    echo '     --jar ARCHIVO selecciona el compilado del plugin principal; --bundles puede suministrar sus dependencias.'
     echo '     bin/inicializar-docker (--status | --stop) PLUGIN RAMA_TICKET'
     echo '     bin/inicializar-docker --destroy PLUGIN RAMA [--keep-branch] [--confirm]'
     echo '     bin/inicializar-docker --delete-branch PLUGIN RAMA_TICKET [--confirm]'
@@ -17,6 +19,7 @@ if [[ ${1:-} == --help ]]; then
 fi
 mode=auto
 bundle_dir=
+plugin_jar=
 current=false
 packs_only=false
 while (( $# )); do
@@ -25,6 +28,11 @@ while (( $# )); do
         --packs-only) packs_only=true; shift ;;
         --sync) mode=sync; shift ;;
         --local) mode=local; shift ;;
+        --jar)
+            [[ -f ${2:-} && -r $2 ]] || fail 'Indica un archivo JAR legible después de --jar.'
+            plugin_jar=$(realpath -- "$2")
+            shift 2
+            ;;
         --bundles)
             [[ -d ${2:-} ]] || fail 'Indica un directorio de JAR compilados después de --bundles.'
             bundle_dir=$(cd -- "$2" && pwd -P)
@@ -37,7 +45,7 @@ while (( $# )); do
         *) break ;;
     esac
 done
-if (( $# < 2 )); then
+if (( $# == 0 )) || { ! "$current" && (( $# < 2 )); }; then
     usage >&2
     exit 2
 fi
@@ -75,6 +83,13 @@ check_manifest() {
 
 plugin=$(plugin_root "$1")
 bundle=${plugin##*/}
+if "$current"; then
+    active_branch=$(git -C "$plugin" symbolic-ref --quiet --short HEAD) ||
+        fail "Con --current, activa una rama local en $bundle."
+    if [[ -z ${2:-} || ( $2 =~ ^[0-9]+$ && "$2" != "$active_branch" ) ]]; then
+        set -- "$1" "$active_branch" "${@:2}"
+    fi
+fi
 ticket=$2
 [[ "$ticket" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || fail 'Nombre de rama del ticket inválido.'
 git check-ref-format "refs/heads/$ticket" >/dev/null
@@ -233,18 +248,15 @@ major=$(cat "$project/templates/version")
 
 port=${3:-8443}
 client=${4:-SYSTEM}
-if "$current"; then
-    [[ $(git -C "$plugin" symbolic-ref --quiet --short HEAD) == "$ticket" ]] ||
-        fail "Con --current, indica la rama actualmente activa de $bundle."
-else
+if ! "$current"; then
     [[ "$ticket" != master && "$ticket" != main && "$ticket" != release-* &&
        ! "$ticket" =~ ^[0-9]+([.][0-9]+)+$ ]] || fail 'Indica una rama de ticket nueva o selecciona --current.'
     if git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket"; then
         fail "Ya existe la rama $ticket en $bundle. Usa --current si es tu rama activa."
     fi
 fi
-if "$packs_only" && [[ -n "$bundle_dir" ]]; then
-    fail 'Elige --bundles o --packs-only.'
+if "$packs_only" && [[ -n "$bundle_dir$plugin_jar" ]]; then
+    fail 'Usa --jar o --bundles únicamente cuando se instalen compilados.'
 fi
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'Puerto HTTPS inválido.'
 [[ "$client" =~ ^[a-zA-Z0-9.-]+$ && "$client" != ALL-CLIENTS* ]] ||
@@ -274,7 +286,7 @@ select_refs() {
 
 if "$current"; then
     master=$(git -C "$plugin" rev-parse --verify 'HEAD^{commit}')
-    printf 'Usando el commit local %s de %s.\n' "$master" "$ticket"
+    printf 'Usando el commit local %s de %s para el entorno %s.\n' "$master" "$active_branch" "$ticket"
 else
     refs=$(select_refs "$plugin" "refs/heads/$release:refs/remotes/origin/$release" \
         'refs/heads/master:refs/remotes/origin/master')
@@ -407,16 +419,89 @@ module_manifests+=("$bundle/META-INF/MANIFEST.MF")
 
 declare -A bundle_jars=() bundle_versions=()
 expected_bundles=()
+build_bundle_chain() (
+    set -euo pipefail
+    local platform_dir core cache key destination work index module local_maven
+    local -a modules=()
+    platform_dir=${IDEMPIERE_TARGET_PLATFORM_DIR:-"$project/../../utilidades/idempiere-target-platform-plugin"}
+    core=${IDEMPIERE_REPOSITORY:-"$project/../idempiere"}
+    [[ -x "$platform_dir/plugin-builder" ]] ||
+        fail 'Indica la plataforma Tycho con IDEMPIERE_TARGET_PLATFORM_DIR.'
+    [[ -d "$core/org.idempiere.p2/target/repository" ]] ||
+        fail "Falta el repositorio p2 compilado de iDempiere en $core."
+    platform_dir=$(realpath -- "$platform_dir")
+    core=$(realpath -- "$core")
+    cache="$project/.build-cache"
+    mkdir -p -- "$cache"
+    key=$(
+        {
+            printf '%s\n' "$release" "$core" "${commits[@]}" "${module_manifests[@]}"
+            git -C "$core" rev-parse HEAD
+            (cd "$platform_dir" && sha256sum plugin-builder TargetPlatform*.java template/*)
+            find "$core/org.idempiere.p2/target/repository" -maxdepth 1 -type f -print0 |
+                sort -z | xargs -0 -r sha256sum
+        } | sha256sum
+    )
+    destination="$cache/${key%% *}"
+    exec 9>"$destination.lock"
+    flock 9
+    if [[ -f "$destination/sha256sums" ]] &&
+       (cd "$destination" && sha256sum -c --status sha256sums); then
+        printf 'Reutilizando el compilado de la cadena seleccionada.\n' >&2
+        printf '%s\n' "$destination"
+        exit 0
+    fi
+
+    local_maven=$(printf '%s\n' "$project/../../"/apache-maven-*/bin/mvn | sort -V | tail -n 1)
+    if [[ -x "$local_maven" ]]; then
+        export PATH="${local_maven%/*}:$PATH"
+    fi
+    command -v mvn >/dev/null && command -v javac >/dev/null ||
+        fail 'La compilación automática requiere Maven 3.9 o posterior y un JDK.'
+    work=$(mktemp -d "$cache/.build.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    mkdir -p "$work/builder" "$work/artifacts"
+    cp -a -- "$platform_dir/"{plugin-builder,TargetPlatformPomGenerator.java,TargetPlatformPluginTagger.java,template} "$work/builder/"
+    mkdir "$work/builder/com.ingeint.template.p2.targetplatform"
+
+    for index in "${!repos[@]}"; do
+        mkdir -p "$work/source/$index"
+        git -C "${repos[index]}" archive "${commits[index]}" | tar -xf - -C "$work/source/$index"
+        module="$work/source/$index/${module_manifests[index]%META-INF/MANIFEST.MF}"
+        [[ -f "$module/pom.xml" ]] || fail "Falta el pom.xml de ${expected_bundles[index]} en el commit seleccionado."
+        printf 'Preparando %s (%s) para compilar.\n' "${expected_bundles[index]}" "${commits[index]}" >&2
+        modules+=("$module")
+    done
+    (
+        cd "$work/builder"
+        IDEMPIERE_REPOSITORY="$core" ./plugin-builder "${modules[@]}"
+    ) >&2
+    cp -- "$work/builder/target/"*.jar "$work/artifacts/"
+    (cd "$work/artifacts" && sha256sum -- ./*.jar > sha256sums)
+    if [[ -d "$destination" ]]; then
+        mv -- "$destination" "$work/previous"
+    fi
+    mv -- "$work/artifacts" "$destination"
+    printf '%s\n' "$destination"
+)
+
 if ! "$packs_only"; then
     for index in "${!repos[@]}"; do
         expected=$(git -C "${repos[index]}" show "${commits[index]}:${module_manifests[index]}" | symbolic_name)
         [[ "$expected" =~ ^[[:alnum:]_.-]+$ ]] || fail 'Nombre simbólico de bundle inválido.'
         expected_bundles+=("$expected")
     done
+    if [[ -z "$bundle_dir$plugin_jar" ]]; then
+        bundle_dir=$(build_bundle_chain)
+    fi
     for index in "${!expected_bundles[@]}"; do
         expected=${expected_bundles[index]}
         target_dir="${repos[index]}/${module_manifests[index]%META-INF/MANIFEST.MF}target"
-        for jar in "${bundle_dir:-$target_dir}"/*.jar; do
+        candidates=("${bundle_dir:-$target_dir}"/*.jar)
+        if [[ "$expected" == "$bundle" && -n "$plugin_jar" ]]; then
+            candidates=("$plugin_jar")
+        fi
+        for jar in "${candidates[@]}"; do
             [[ -f "$jar" && "$jar" != *-sources.jar && "$jar" != *-javadoc.jar && "$jar" != *-tests.jar ]] || continue
             manifest=$(unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null) || continue
             [[ $(symbolic_name <<< "$manifest") == "$expected" ]] || continue
@@ -433,10 +518,46 @@ if ! "$packs_only"; then
             fi
         done
     done
+    if [[ -n "$plugin_jar" && -z ${bundle_jars[$bundle]:-} ]]; then
+        fail "El archivo indicado con --jar no es un JAR compatible de $bundle: $plugin_jar."
+    fi
     for name in "${expected_bundles[@]}"; do
         [[ -n ${bundle_jars[$name]:-} ]] || fail "Falta el JAR compilado de $name en ${bundle_dir:-el target del módulo}. Compila el plugin o usa --packs-only."
         printf 'JAR seleccionado: %s\n' "${bundle_jars[$name]}"
     done
+    printf 'Commit seleccionado para %s: %s\n' "$bundle" "$master"
+    commit_time=$(git -C "$plugin" show -s --format=%ct "$master")
+    if (( $(stat -c %Y -- "${bundle_jars[$bundle]}") < commit_time )); then
+        printf 'Aviso: el JAR tiene una fecha de modificación anterior al commit seleccionado.\n' >&2
+    fi
+    if [[ -n $(git -C "$plugin" status --porcelain -- "$bundle") ]]; then
+        printf 'Aviso: hay cambios locales en %s. Los 2Packs se validan contra el commit seleccionado.\n' "$bundle" >&2
+    fi
+    last_run=
+    for receipt in "$project/.environments/"*/bundle-run; do
+        [[ -f "$receipt" ]] || continue
+        mapfile -t previous_run < "$receipt"
+        [[ ${previous_run[0]:-} == "$common_dir" && ${previous_run[2]:-} == "$bundle"-*.jar ]] || continue
+        if [[ -z "$last_run" || "$receipt" -nt "$last_run" ]]; then
+            last_run=$receipt
+        fi
+    done
+    if [[ -n "$last_run" ]]; then
+        mapfile -t previous_run < "$last_run"
+        last_jar="${last_run%/*}/bundles/${previous_run[2]}"
+        printf 'Último entorno disponible con arranque verificado: %s (commit %s).\n' "${last_run%/*}" "${previous_run[1]}"
+        if [[ "${previous_run[1]}" != "$master" ]] &&
+           git -C "$plugin" cat-file -e "${previous_run[1]}^{commit}" 2>/dev/null; then
+            git -C "$plugin" diff --stat "${previous_run[1]}" "$master" -- "$bundle"
+        fi
+        if [[ -f "$last_jar" ]]; then
+            if cmp -s -- "${bundle_jars[$bundle]}" "$last_jar"; then
+                printf 'El JAR seleccionado es idéntico al de ese arranque.\n'
+            else
+                printf 'El JAR seleccionado difiere del de ese arranque.\n'
+            fi
+        fi
+    fi
 fi
 
 pack_repos=()
@@ -622,5 +743,8 @@ if ! start_services; then
         docker compose logs --tail 80 >&2 || :
     fi
     fail "El entorno se conservó para diagnóstico en $workspace."
+fi
+if ! "$packs_only"; then
+    printf '%s\n' "$common_dir" "$master" "$bundle-${bundle_versions[$bundle]}.jar" > "$workspace/bundle-run"
 fi
 printf 'iDempiere %s listo en https://127.0.0.1:%s/webui/\n' "$release" "$port"
