@@ -4,6 +4,8 @@ set -euo pipefail
 usage() {
     echo 'Uso: bin/inicializar-docker [--sync | --local] [--current] [--bundles DIRECTORIO | --packs-only] PLUGIN RAMA [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
     echo '     bin/inicializar-docker --current PLUGIN [NOMBRE_ENTORNO] [PUERTO_HTTPS] [VALOR_CLIENTE [PLUGIN_PREVIO ...]]'
+    echo '     bin/inicializar-docker --core-only NOMBRE_ENTORNO [PUERTO_HTTPS]'
+    echo '     bin/inicializar-docker --core-only (--status | --stop | --destroy) NOMBRE_ENTORNO [--confirm]'
     echo '     --jar ARCHIVO selecciona el compilado del plugin principal; --bundles puede suministrar sus dependencias.'
     echo '     bin/inicializar-docker (--status | --stop) PLUGIN RAMA_TICKET'
     echo '     bin/inicializar-docker --destroy PLUGIN RAMA [--keep-branch] [--confirm]'
@@ -21,9 +23,11 @@ mode=auto
 bundle_dir=
 plugin_jar=
 current=false
+core_only=false
 packs_only=false
 while (( $# )); do
     case "$1" in
+        --core-only) core_only=true; shift ;;
         --current) current=true; shift ;;
         --packs-only) packs_only=true; shift ;;
         --sync) mode=sync; shift ;;
@@ -45,7 +49,7 @@ while (( $# )); do
         *) break ;;
     esac
 done
-if (( $# == 0 )) || { ! "$current" && (( $# < 2 )); }; then
+if (( $# == 0 )) || { ! "$core_only" && ! "$current" && (( $# < 2 )); }; then
     usage >&2
     exit 2
 fi
@@ -81,21 +85,33 @@ check_manifest() {
         fail "Bundle-Version $bundle_version de $bundle_id en $commit no coincide con $release."
 }
 
-plugin=$(plugin_root "$1")
-bundle=${plugin##*/}
-if "$current"; then
-    active_branch=$(git -C "$plugin" symbolic-ref --quiet --short HEAD) ||
-        fail "Con --current, activa una rama local en $bundle."
-    if [[ -z ${2:-} || ( $2 =~ ^[0-9]+$ && "$2" != "$active_branch" ) ]]; then
-        set -- "$1" "$active_branch" "${@:2}"
+if "$core_only"; then
+    [[ -z "$bundle_dir$plugin_jar" && "$current" == false && "$mode" != delete-branch ]] ||
+        fail 'El modo --core-only no usa ramas ni JAR de plugins.'
+    ticket=$1
+    [[ "$ticket" =~ ^[a-z0-9][a-z0-9_-]*$ ]] ||
+        fail 'Usa un nombre de entorno con minúsculas, números, guiones o guiones bajos.'
+    environment="idempiere-core-$ticket"
+    packs_only=true
+else
+    plugin=$(plugin_root "$1")
+    bundle=${plugin##*/}
+    if "$current"; then
+        active_branch=$(git -C "$plugin" symbolic-ref --quiet --short HEAD) ||
+            fail "Con --current, activa una rama local en $bundle."
+        if [[ -z ${2:-} || ( $2 =~ ^[0-9]+$ && "$2" != "$active_branch" ) ]]; then
+            set -- "$1" "$active_branch" "${@:2}"
+        fi
     fi
+    ticket=$2
+    [[ "$ticket" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || fail 'Nombre de rama del ticket inválido.'
+    git check-ref-format "refs/heads/$ticket" >/dev/null
+    environment=$(printf '%s-%s' "$bundle" "$ticket" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')
 fi
-ticket=$2
-[[ "$ticket" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]] || fail 'Nombre de rama del ticket inválido.'
-git check-ref-format "refs/heads/$ticket" >/dev/null
-environment=$(printf '%s-%s' "$bundle" "$ticket" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')
 workspace="$project/.environments/$environment"
-common_dir=$(git -C "$plugin" rev-parse --path-format=absolute --git-common-dir)
+if ! "$core_only"; then
+    common_dir=$(git -C "$plugin" rev-parse --path-format=absolute --git-common-dir)
+fi
 
 confirm_removal() {
     local question=$1 confirmation=${2:-} answer
@@ -160,6 +176,12 @@ environment_compose() {
 check_environment_identity() {
     worktree="$workspace/plugin"
     borrowed=false
+    if "$core_only"; then
+        [[ -f "$workspace/core-only" && ! -L "$workspace/core-only" ]] ||
+            fail "El entorno $environment no es un entorno de iDempiere sin plugins."
+        borrowed=true
+        return
+    fi
     if [[ -f "$workspace/current-branch" && ! -L "$workspace/current-branch" ]]; then
         [[ $(cat "$workspace/current-branch") == "$(printf '%s\n%s' "$common_dir" "$ticket")" ]] ||
             fail 'El entorno corresponde a otro repositorio o rama.'
@@ -174,7 +196,11 @@ check_environment_identity() {
 }
 
 if [[ "$mode" == status || "$mode" == stop ]]; then
-    (( $# == 2 )) || fail "Usa --$mode PLUGIN RAMA."
+    if "$core_only"; then
+        (( $# == 1 )) || fail "Usa --core-only --$mode NOMBRE_ENTORNO."
+    else
+        (( $# == 2 )) || fail "Usa --$mode PLUGIN RAMA."
+    fi
     require_environment
     check_environment_identity
     check_docker_owner
@@ -189,7 +215,9 @@ fi
 if [[ "$mode" == destroy ]]; then
     keep=false
     confirmation=
-    for option in "${@:3}"; do
+    option_index=3
+    if "$core_only"; then option_index=2; fi
+    for option in "${@:$option_index}"; do
         case "$option" in
             --keep-branch) keep=true ;;
             --confirm) confirmation=--confirm ;;
@@ -215,7 +243,9 @@ if [[ "$mode" == destroy ]]; then
     fi
 
     printf 'Entorno: %s\nSe eliminarán los contenedores, la red, el volumen PostgreSQL, los logs y los archivos de este entorno.\n' "$workspace"
-    if "$keep"; then
+    if "$core_only"; then
+        :
+    elif "$keep"; then
         printf 'Se conservará la rama Git %s.\n' "$ticket"
     else
         printf 'También se eliminará la rama Git %s.\n' "$ticket"
@@ -246,354 +276,382 @@ release=$(cat "$project/templates/plugin-release")
 major=$(cat "$project/templates/version")
 [[ "$release" == "$major".* ]] || fail 'La plantilla y el release configurado no coinciden.'
 
-port=${3:-8443}
-client=${4:-SYSTEM}
-if ! "$current"; then
-    [[ "$ticket" != master && "$ticket" != main && "$ticket" != release-* &&
-       ! "$ticket" =~ ^[0-9]+([.][0-9]+)+$ ]] || fail 'Indica una rama de ticket nueva o selecciona --current.'
-    if git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket"; then
-        fail "Ya existe la rama $ticket en $bundle. Usa --current si es tu rama activa."
+if "$core_only"; then
+    (( $# <= 2 )) || fail 'Usa --core-only NOMBRE_ENTORNO [PUERTO_HTTPS].'
+    port=${2:-8443}
+else
+    port=${3:-8443}
+    client=${4:-SYSTEM}
+    if ! "$current"; then
+        [[ "$ticket" != master && "$ticket" != main && "$ticket" != release-* &&
+           ! "$ticket" =~ ^[0-9]+([.][0-9]+)+$ ]] || fail 'Indica una rama de ticket nueva o selecciona --current.'
+        if git -C "$plugin" show-ref --verify --quiet "refs/heads/$ticket"; then
+            fail "Ya existe la rama $ticket en $bundle. Usa --current si es tu rama activa."
+        fi
     fi
-fi
-if "$packs_only" && [[ -n "$bundle_dir$plugin_jar" ]]; then
-    fail 'Usa --jar o --bundles únicamente cuando se instalen compilados.'
+    if "$packs_only" && [[ -n "$bundle_dir$plugin_jar" ]]; then
+        fail 'Usa --jar o --bundles únicamente cuando se instalen compilados.'
+    fi
+    [[ "$client" =~ ^[a-zA-Z0-9.-]+$ && "$client" != ALL-CLIENTS* ]] ||
+        fail 'Indica el valor de búsqueda del cliente de destino.'
+
 fi
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'Puerto HTTPS inválido.'
-[[ "$client" =~ ^[a-zA-Z0-9.-]+$ && "$client" != ALL-CLIENTS* ]] ||
-    fail 'Indica el valor de búsqueda del cliente de destino.'
 
-select_refs() {
-    local repo=$1
-    shift
-    if [[ "$mode" == local ]]; then
-        echo refs/heads
-    elif git -C "$repo" fetch --atomic --no-tags origin "$@" >&2; then
-        printf 'Usando ramas actualizadas de origin para %s.\n' "${repo##*/}" >&2
-        echo refs/remotes/origin
-    elif [[ "$mode" == sync ]]; then
-        fail "No se pudo sincronizar origin de ${repo##*/}."
+pack_paths=()
+prepare_plugins() {
+    select_refs() {
+        local repo=$1
+        shift
+        if [[ "$mode" == local ]]; then
+            echo refs/heads
+        elif git -C "$repo" fetch --atomic --no-tags origin "$@" >&2; then
+            printf 'Usando ramas actualizadas de origin para %s.\n' "${repo##*/}" >&2
+            echo refs/remotes/origin
+        elif [[ "$mode" == sync ]]; then
+            fail "No se pudo sincronizar origin de ${repo##*/}."
+        else
+            printf 'No se pudo sincronizar origin de %s.\n' "${repo##*/}" >&2
+            [[ -t 0 ]] || fail 'Para continuar con las ramas locales sin interacción, vuelve a ejecutar con --local.'
+            local answer
+            if ! read -r -p '¿Continuar con las ramas locales? [s/N] ' answer ||
+                [[ "$answer" != s && "$answer" != S ]]; then
+                fail 'Inicialización interrumpida.'
+            fi
+            echo refs/heads
+        fi
+    }
+
+    if "$current"; then
+        master=$(git -C "$plugin" rev-parse --verify 'HEAD^{commit}')
+        printf 'Usando el commit local %s de %s para el entorno %s.\n' "$master" "$active_branch" "$ticket"
     else
-        printf 'No se pudo sincronizar origin de %s.\n' "${repo##*/}" >&2
-        [[ -t 0 ]] || fail 'Para continuar con las ramas locales sin interacción, vuelve a ejecutar con --local.'
-        local answer
-        if ! read -r -p '¿Continuar con las ramas locales? [s/N] ' answer ||
-            [[ "$answer" != s && "$answer" != S ]]; then
-            fail 'Inicialización interrumpida.'
-        fi
-        echo refs/heads
+        refs=$(select_refs "$plugin" "refs/heads/$release:refs/remotes/origin/$release" \
+            'refs/heads/master:refs/remotes/origin/master')
+        master=$(git -C "$plugin" rev-parse --verify --quiet "$refs/master^{commit}") ||
+            fail "No existe la rama $refs/master de $bundle."
+        release_commit=$(git -C "$plugin" rev-parse --verify --quiet "$refs/$release^{commit}") ||
+            fail "No existe la rama $refs/$release de $bundle."
+        git -C "$plugin" merge-base --is-ancestor "$release_commit" "$master" ||
+            fail "$refs/master no incluye $refs/$release de $bundle."
+
+        check_manifest "$plugin" "$release_commit"
     fi
-}
+    check_manifest "$plugin" "$master"
 
-if "$current"; then
-    master=$(git -C "$plugin" rev-parse --verify 'HEAD^{commit}')
-    printf 'Usando el commit local %s de %s para el entorno %s.\n' "$master" "$active_branch" "$ticket"
-else
-    refs=$(select_refs "$plugin" "refs/heads/$release:refs/remotes/origin/$release" \
-        'refs/heads/master:refs/remotes/origin/master')
-    master=$(git -C "$plugin" rev-parse --verify --quiet "$refs/master^{commit}") ||
-        fail "No existe la rama $refs/master de $bundle."
-    release_commit=$(git -C "$plugin" rev-parse --verify --quiet "$refs/$release^{commit}") ||
-        fail "No existe la rama $refs/$release de $bundle."
-    git -C "$plugin" merge-base --is-ancestor "$release_commit" "$master" ||
-        fail "$refs/master no incluye $refs/$release de $bundle."
-
-    check_manifest "$plugin" "$release_commit"
-fi
-check_manifest "$plugin" "$master"
-
-required_bundles() {
-    git -C "$1" show "$2:$3" |
-        awk '
-            { sub(/\r$/, "") }
-            /^Require-Bundle: / { header = substr($0, 17); reading = 1; next }
-            reading && /^ / { header = header substr($0, 2); next }
-            reading { reading = 0 }
-            END {
-                gsub(/"optional"/, "optional", header)
-                gsub(/"[^"]*"/, "", header)
-                count = split(header, clauses, ",")
-                for (i = 1; i <= count; i++) {
-                    if (clauses[i] ~ /resolution[[:space:]]*:=[[:space:]]*optional/) continue
-                    split(clauses[i], attributes, ";")
-                    name = attributes[1]
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
-                    if (name ~ /^[[:alnum:]_.-]+$/) print name
+    required_bundles() {
+        git -C "$1" show "$2:$3" |
+            awk '
+                { sub(/\r$/, "") }
+                /^Require-Bundle: / { header = substr($0, 17); reading = 1; next }
+                reading && /^ / { header = header substr($0, 2); next }
+                reading { reading = 0 }
+                END {
+                    gsub(/"optional"/, "optional", header)
+                    gsub(/"[^"]*"/, "", header)
+                    count = split(header, clauses, ",")
+                    for (i = 1; i <= count; i++) {
+                        if (clauses[i] ~ /resolution[[:space:]]*:=[[:space:]]*optional/) continue
+                        split(clauses[i], attributes, ";")
+                        name = attributes[1]
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+                        if (name ~ /^[[:alnum:]_.-]+$/) print name
+                    }
                 }
-            }
-        '
-}
+            '
+    }
 
-docker compose version >/dev/null
-docker info --format '{{.ServerVersion}}' >/dev/null
-platform=$(docker run --rm --network none --entrypoint /bin/sh "idempiereofficial/idempiere:$major-release" -c '
-    cd "$IDEMPIERE_HOME" || exit 1
-    cut -d , -f 1 configuration/org.eclipse.equinox.simpleconfigurator/bundles.info
-') || fail "No se pudieron identificar los bundles de la imagen de iDempiere $major."
-[[ -n "$platform" ]] || fail 'La imagen no devolvió su inventario de bundles.'
-declare -A platform_bundles=()
-while IFS= read -r name; do
-    [[ ! "$name" =~ ^[[:alnum:]_.-]+$ ]] || platform_bundles[$name]=1
-done <<< "$platform"
+    docker compose version >/dev/null
+    docker info --format '{{.ServerVersion}}' >/dev/null
+    platform=$(docker run --rm --network none --entrypoint /bin/sh "idempiereofficial/idempiere:$major-release" -c '
+        cd "$IDEMPIERE_HOME" || exit 1
+        cut -d , -f 1 configuration/org.eclipse.equinox.simpleconfigurator/bundles.info
+    ') || fail "No se pudieron identificar los bundles de la imagen de iDempiere $major."
+    [[ -n "$platform" ]] || fail 'La imagen no devolvió su inventario de bundles.'
+    declare -A platform_bundles=()
+    while IFS= read -r name; do
+        [[ ! "$name" =~ ^[[:alnum:]_.-]+$ ]] || platform_bundles[$name]=1
+    done <<< "$platform"
 
-repos=()
-commits=()
-module_manifests=()
-explicit=()
-declare -A bundle_repos=() bundle_manifests=() ambiguous=()
-declare -A visiting=() resolved=() dependency_commits=()
+    repos=()
+    commits=()
+    module_manifests=()
+    explicit=()
+    declare -A bundle_repos=() bundle_manifests=() ambiguous=()
+    declare -A visiting=() resolved=() dependency_commits=()
 
-index_bundles() {
-    local repo=$1 file name
-    for file in "$repo"/META-INF/MANIFEST.MF "$repo"/*/META-INF/MANIFEST.MF; do
-        [[ -f "$file" ]] || continue
-        name=$(symbolic_name < "$file")
-        [[ "$name" =~ ^[[:alnum:]_.-]+$ ]] || continue
-        if [[ -n ${bundle_manifests[$name]:-} && ${bundle_repos[$name]}/${bundle_manifests[$name]} != "$file" ]]; then
-            ambiguous[$name]=1
-        fi
-        bundle_repos[$name]=$repo
-        bundle_manifests[$name]=${file#"$repo/"}
+    index_bundles() {
+        local repo=$1 file name
+        for file in "$repo"/META-INF/MANIFEST.MF "$repo"/*/META-INF/MANIFEST.MF; do
+            [[ -f "$file" ]] || continue
+            name=$(symbolic_name < "$file")
+            [[ "$name" =~ ^[[:alnum:]_.-]+$ ]] || continue
+            if [[ -n ${bundle_manifests[$name]:-} && ${bundle_repos[$name]}/${bundle_manifests[$name]} != "$file" ]]; then
+                ambiguous[$name]=1
+            fi
+            bundle_repos[$name]=$repo
+            bundle_manifests[$name]=${file#"$repo/"}
+        done
+    }
+
+    for repo in "${plugin%/*}"/*; do
+        [[ -e "$repo/.git" && -d "$repo" ]] || continue
+        index_bundles "$(cd -- "$repo" && pwd -P)"
     done
-}
+    for dependency in "${@:5}"; do
+        repo=$(plugin_root "$dependency")
+        [[ "$repo" != "$plugin" ]] || fail 'El plugin principal no puede ser su propia dependencia.'
+        index_bundles "$repo"
+        if [[ -f "$repo/${repo##*/}/META-INF/MANIFEST.MF" ]]; then
+            explicit+=("$(symbolic_name < "$repo/${repo##*/}/META-INF/MANIFEST.MF")")
+        fi
+    done
 
-for repo in "${plugin%/*}"/*; do
-    [[ -e "$repo/.git" && -d "$repo" ]] || continue
-    index_bundles "$(cd -- "$repo" && pwd -P)"
-done
-for dependency in "${@:5}"; do
-    repo=$(plugin_root "$dependency")
-    [[ "$repo" != "$plugin" ]] || fail 'El plugin principal no puede ser su propia dependencia.'
-    index_bundles "$repo"
-    if [[ -f "$repo/${repo##*/}/META-INF/MANIFEST.MF" ]]; then
-        explicit+=("$(symbolic_name < "$repo/${repo##*/}/META-INF/MANIFEST.MF")")
-    fi
-done
+    resolve_dependency() {
+        local name=$1 repo manifest dependency_refs commit
+        [[ -z ${resolved[$name]:-} ]] || return 0
+        [[ -z ${visiting[$name]:-} ]] || fail "Dependencia circular: $name."
+        [[ -z ${ambiguous[$name]:-} ]] || fail "Hay varios manifiestos que declaran $name."
+        repo=${bundle_repos[$name]}
+        manifest=${bundle_manifests[$name]}
+        visiting[$name]=1
+        if [[ -z ${dependency_commits[$repo]:-} ]]; then
+            dependency_refs=$(select_refs "$repo" "refs/heads/$release:refs/remotes/origin/$release")
+            commit=$(git -C "$repo" rev-parse --verify --quiet "$dependency_refs/$release^{commit}") ||
+                fail "No existe la rama $dependency_refs/$release de ${repo##*/}."
+            dependency_commits[$repo]=$commit
+        fi
+        commit=${dependency_commits[$repo]}
+        check_manifest "$repo" "$commit" "$name" "$manifest"
+        resolve_required_bundles "$repo" "$commit" "$manifest"
+        repos+=("$repo")
+        commits+=("$commit")
+        module_manifests+=("$manifest")
+        resolved[$name]=1
+        unset 'visiting[$name]'
+    }
 
-resolve_dependency() {
-    local name=$1 repo manifest dependency_refs commit
-    [[ -z ${resolved[$name]:-} ]] || return 0
-    [[ -z ${visiting[$name]:-} ]] || fail "Dependencia circular: $name."
-    [[ -z ${ambiguous[$name]:-} ]] || fail "Hay varios manifiestos que declaran $name."
-    repo=${bundle_repos[$name]}
-    manifest=${bundle_manifests[$name]}
-    visiting[$name]=1
-    if [[ -z ${dependency_commits[$repo]:-} ]]; then
-        dependency_refs=$(select_refs "$repo" "refs/heads/$release:refs/remotes/origin/$release")
-        commit=$(git -C "$repo" rev-parse --verify --quiet "$dependency_refs/$release^{commit}") ||
-            fail "No existe la rama $dependency_refs/$release de ${repo##*/}."
-        dependency_commits[$repo]=$commit
-    fi
-    commit=${dependency_commits[$repo]}
-    check_manifest "$repo" "$commit" "$name" "$manifest"
-    resolve_required_bundles "$repo" "$commit" "$manifest"
-    repos+=("$repo")
-    commits+=("$commit")
-    module_manifests+=("$manifest")
-    resolved[$name]=1
-    unset 'visiting[$name]'
-}
+    resolve_required_bundles() {
+        local repo=$1 commit=$2 manifest=$3 declared name
+        local -a names
+        declared=$(required_bundles "$repo" "$commit" "$manifest")
+        [[ -n "$declared" ]] || return 0
+        mapfile -t names <<< "$declared"
+        for name in "${names[@]}"; do
+            [[ -z ${platform_bundles[$name]:-} ]] || continue
+            [[ -n ${bundle_repos[$name]:-} ]] ||
+                fail "$manifest requiere $name. El bundle no está en la imagen de iDempiere ni en los repositorios disponibles."
+            printf 'Dependencia declarada: %s requiere %s (repositorio %s).\n'             "${manifest%/META-INF/MANIFEST.MF}" "$name" "${bundle_repos[$name]##*/}"
+            resolve_dependency "$name"
+        done
+    }
 
-resolve_required_bundles() {
-    local repo=$1 commit=$2 manifest=$3 declared name
-    local -a names
-    declared=$(required_bundles "$repo" "$commit" "$manifest")
-    [[ -n "$declared" ]] || return 0
-    mapfile -t names <<< "$declared"
-    for name in "${names[@]}"; do
-        [[ -z ${platform_bundles[$name]:-} ]] || continue
-        [[ -n ${bundle_repos[$name]:-} ]] ||
-            fail "$manifest requiere $name. El bundle no está en la imagen de iDempiere ni en los repositorios disponibles."
-        printf 'Dependencia declarada: %s requiere %s (repositorio %s).\n'             "${manifest%/META-INF/MANIFEST.MF}" "$name" "${bundle_repos[$name]##*/}"
+    visiting[$bundle]=1
+    for name in "${explicit[@]}"; do
         resolve_dependency "$name"
     done
-}
+    resolve_required_bundles "$plugin" "$master" "$bundle/META-INF/MANIFEST.MF"
+    repos+=("$plugin")
+    commits+=("$master")
+    module_manifests+=("$bundle/META-INF/MANIFEST.MF")
 
-visiting[$bundle]=1
-for name in "${explicit[@]}"; do
-    resolve_dependency "$name"
-done
-resolve_required_bundles "$plugin" "$master" "$bundle/META-INF/MANIFEST.MF"
-repos+=("$plugin")
-commits+=("$master")
-module_manifests+=("$bundle/META-INF/MANIFEST.MF")
-
-declare -A bundle_jars=() bundle_versions=()
-expected_bundles=()
-build_bundle_chain() (
-    set -euo pipefail
-    local platform_dir core cache key destination work index module local_maven
-    local -a modules=()
-    platform_dir=${IDEMPIERE_TARGET_PLATFORM_DIR:-"$project/../../utilidades/idempiere-target-platform-plugin"}
-    core=${IDEMPIERE_REPOSITORY:-"$project/../idempiere"}
-    [[ -x "$platform_dir/plugin-builder" ]] ||
-        fail 'Indica la plataforma Tycho con IDEMPIERE_TARGET_PLATFORM_DIR.'
-    [[ -d "$core/org.idempiere.p2/target/repository" ]] ||
-        fail "Falta el repositorio p2 compilado de iDempiere en $core."
-    platform_dir=$(realpath -- "$platform_dir")
-    core=$(realpath -- "$core")
-    cache="$project/.build-cache"
-    mkdir -p -- "$cache"
-    key=$(
-        {
-            printf '%s\n' "$release" "$core" "${commits[@]}" "${module_manifests[@]}"
-            git -C "$core" rev-parse HEAD
-            (cd "$platform_dir" && sha256sum plugin-builder TargetPlatform*.java template/*)
-            find "$core/org.idempiere.p2/target/repository" -maxdepth 1 -type f -print0 |
-                sort -z | xargs -0 -r sha256sum
-        } | sha256sum
-    )
-    destination="$cache/${key%% *}"
-    exec 9>"$destination.lock"
-    flock 9
-    if [[ -f "$destination/sha256sums" ]] &&
-       (cd "$destination" && sha256sum -c --status sha256sums); then
-        printf 'Reutilizando el compilado de la cadena seleccionada.\n' >&2
-        printf '%s\n' "$destination"
-        exit 0
-    fi
-
-    local_maven=$(printf '%s\n' "$project/../../"/apache-maven-*/bin/mvn | sort -V | tail -n 1)
-    if [[ -x "$local_maven" ]]; then
-        export PATH="${local_maven%/*}:$PATH"
-    fi
-    command -v mvn >/dev/null && command -v javac >/dev/null ||
-        fail 'La compilación automática requiere Maven 3.9 o posterior y un JDK.'
-    work=$(mktemp -d "$cache/.build.XXXXXXXX")
-    trap 'rm -rf -- "$work"' EXIT
-    mkdir -p "$work/builder" "$work/artifacts"
-    cp -a -- "$platform_dir/"{plugin-builder,TargetPlatformPomGenerator.java,TargetPlatformPluginTagger.java,template} "$work/builder/"
-    mkdir "$work/builder/com.ingeint.template.p2.targetplatform"
-
-    for index in "${!repos[@]}"; do
-        mkdir -p "$work/source/$index"
-        git -C "${repos[index]}" archive "${commits[index]}" | tar -xf - -C "$work/source/$index"
-        module="$work/source/$index/${module_manifests[index]%META-INF/MANIFEST.MF}"
-        [[ -f "$module/pom.xml" ]] || fail "Falta el pom.xml de ${expected_bundles[index]} en el commit seleccionado."
-        printf 'Preparando %s (%s) para compilar.\n' "${expected_bundles[index]}" "${commits[index]}" >&2
-        modules+=("$module")
-    done
-    (
-        cd "$work/builder"
-        IDEMPIERE_REPOSITORY="$core" ./plugin-builder "${modules[@]}"
-    ) >&2
-    cp -- "$work/builder/target/"*.jar "$work/artifacts/"
-    (cd "$work/artifacts" && sha256sum -- ./*.jar > sha256sums)
-    if [[ -d "$destination" ]]; then
-        mv -- "$destination" "$work/previous"
-    fi
-    mv -- "$work/artifacts" "$destination"
-    printf '%s\n' "$destination"
-)
-
-if ! "$packs_only"; then
-    for index in "${!repos[@]}"; do
-        expected=$(git -C "${repos[index]}" show "${commits[index]}:${module_manifests[index]}" | symbolic_name)
-        [[ "$expected" =~ ^[[:alnum:]_.-]+$ ]] || fail 'Nombre simbólico de bundle inválido.'
-        expected_bundles+=("$expected")
-    done
-    if [[ -z "$bundle_dir$plugin_jar" ]]; then
-        bundle_dir=$(build_bundle_chain)
-    fi
-    for index in "${!expected_bundles[@]}"; do
-        expected=${expected_bundles[index]}
-        target_dir="${repos[index]}/${module_manifests[index]%META-INF/MANIFEST.MF}target"
-        candidates=("${bundle_dir:-$target_dir}"/*.jar)
-        if [[ "$expected" == "$bundle" && -n "$plugin_jar" ]]; then
-            candidates=("$plugin_jar")
+    declare -gA bundle_jars=() bundle_versions=()
+    expected_bundles=()
+    build_bundle_chain() (
+        set -euo pipefail
+        local platform_dir core cache key destination work index module local_maven
+        local checkout_root version_root p2_bundles core_bundle
+        local -a modules=() core_bundles=()
+        checkout_root=$(realpath -- "$project/../..")
+        version_root="$(dirname -- "$checkout_root")/idempiere$major"
+        if [[ ! -d "$version_root/sources/idempiere" ]]; then
+            version_root=$checkout_root
         fi
-        for jar in "${candidates[@]}"; do
-            [[ -f "$jar" && "$jar" != *-sources.jar && "$jar" != *-javadoc.jar && "$jar" != *-tests.jar ]] || continue
-            manifest=$(unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null) || continue
-            [[ $(symbolic_name <<< "$manifest") == "$expected" ]] || continue
-            version=$(awk '/^Bundle-Version:/ { sub(/^[^:]+:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }' <<< "$manifest")
-            [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+([.][a-zA-Z0-9_-]+)?$ &&
-                ( "$version" == "$release" || "$version" == "$release".* ) ]] || continue
-            previous=${bundle_jars[$expected]:-}
-            if [[ -n "$bundle_dir" && -n "$previous" ]]; then
-                fail "Hay más de un JAR compatible para $expected en $bundle_dir."
+        platform_dir=${IDEMPIERE_TARGET_PLATFORM_DIR:-"$version_root/utilidades/idempiere-target-platform-plugin"}
+        core=${IDEMPIERE_REPOSITORY:-"$version_root/sources/idempiere"}
+        [[ -x "$platform_dir/plugin-builder" ]] ||
+            fail 'Indica la plataforma Tycho con IDEMPIERE_TARGET_PLATFORM_DIR.'
+        p2_bundles="$core/org.idempiere.p2/target/repository/plugins"
+        [[ -d "$p2_bundles" ]] ||
+            fail "Falta el repositorio p2 compilado de iDempiere en $core."
+        core_bundles=("$p2_bundles"/org.adempiere.base_*.jar)
+        for core_bundle in "${core_bundles[@]}"; do
+            [[ -f "$core_bundle" && "${core_bundle##*/}" == "org.adempiere.base_$release."* ]] ||
+                fail "El repositorio p2 de $core no corresponde a iDempiere $release. Indica el checkout correcto con IDEMPIERE_REPOSITORY."
+        done
+        platform_dir=$(realpath -- "$platform_dir")
+        core=$(realpath -- "$core")
+        cache="$project/.build-cache"
+        mkdir -p -- "$cache"
+        key=$(
+            {
+                printf '%s\n' "$release" "$core" "${commits[@]}" "${module_manifests[@]}"
+                git -C "$core" rev-parse HEAD
+                (cd "$platform_dir" && sha256sum plugin-builder TargetPlatform*.java template/*)
+                find "$core/org.idempiere.p2/target/repository" -maxdepth 1 -type f -print0 |
+                    sort -z | xargs -0 -r sha256sum
+            } | sha256sum
+        )
+        destination="$cache/${key%% *}"
+        exec 9>"$destination.lock"
+        flock 9
+        if [[ -f "$destination/sha256sums" ]] &&
+           (cd "$destination" && sha256sum -c --status sha256sums); then
+            printf 'Reutilizando el compilado de la cadena seleccionada.\n' >&2
+            printf '%s\n' "$destination"
+            exit 0
+        fi
+
+        local_maven=$(printf '%s\n' "$version_root"/apache-maven-*/bin/mvn | sort -V | tail -n 1)
+        if [[ -x "$local_maven" ]]; then
+            export PATH="${local_maven%/*}:$PATH"
+        fi
+        command -v mvn >/dev/null && command -v javac >/dev/null ||
+            fail 'La compilación automática requiere Maven 3.9 o posterior y un JDK.'
+        work=$(mktemp -d "$cache/.build.XXXXXXXX")
+        trap 'rm -rf -- "$work"' EXIT
+        mkdir -p "$work/builder" "$work/artifacts"
+        cp -a -- "$platform_dir/"{plugin-builder,TargetPlatformPomGenerator.java,TargetPlatformPluginTagger.java,template} "$work/builder/"
+        mkdir "$work/builder/com.ingeint.template.p2.targetplatform"
+
+        for index in "${!repos[@]}"; do
+            mkdir -p "$work/source/$index"
+            git -C "${repos[index]}" archive "${commits[index]}" | tar -xf - -C "$work/source/$index"
+            module="$work/source/$index/${module_manifests[index]%META-INF/MANIFEST.MF}"
+            [[ -f "$module/pom.xml" ]] || fail "Falta el pom.xml de ${expected_bundles[index]} en el commit seleccionado."
+            printf 'Preparando %s (%s) para compilar.\n' "${expected_bundles[index]}" "${commits[index]}" >&2
+            modules+=("$module")
+        done
+        (
+            cd "$work/builder"
+            export IDEMPIERE_REPOSITORY="$core"
+            export MAVEN_ARGS="${MAVEN_ARGS:+$MAVEN_ARGS }-Drevision=$release-SNAPSHOT"
+            ./plugin-builder "${modules[@]}"
+        ) >&2
+        cp -- "$work/builder/target/"*.jar "$work/artifacts/"
+        (cd "$work/artifacts" && sha256sum -- ./*.jar > sha256sums)
+        if [[ -d "$destination" ]]; then
+            mv -- "$destination" "$work/previous"
+        fi
+        mv -- "$work/artifacts" "$destination"
+        printf '%s\n' "$destination"
+    )
+
+    if ! "$packs_only"; then
+        for index in "${!repos[@]}"; do
+            expected=$(git -C "${repos[index]}" show "${commits[index]}:${module_manifests[index]}" | symbolic_name)
+            [[ "$expected" =~ ^[[:alnum:]_.-]+$ ]] || fail 'Nombre simbólico de bundle inválido.'
+            expected_bundles+=("$expected")
+        done
+        if [[ -z "$bundle_dir$plugin_jar" ]]; then
+            bundle_dir=$(build_bundle_chain)
+        fi
+        for index in "${!expected_bundles[@]}"; do
+            expected=${expected_bundles[index]}
+            target_dir="${repos[index]}/${module_manifests[index]%META-INF/MANIFEST.MF}target"
+            candidates=("${bundle_dir:-$target_dir}"/*.jar)
+            if [[ "$expected" == "$bundle" && -n "$plugin_jar" ]]; then
+                candidates=("$plugin_jar")
             fi
-            if [[ -z "$previous" || "$jar" -nt "$previous" ]]; then
-                bundle_jars[$expected]=$jar
-                bundle_versions[$expected]=$version
+            for jar in "${candidates[@]}"; do
+                [[ -f "$jar" && "$jar" != *-sources.jar && "$jar" != *-javadoc.jar && "$jar" != *-tests.jar ]] || continue
+                manifest=$(unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null) || continue
+                [[ $(symbolic_name <<< "$manifest") == "$expected" ]] || continue
+                version=$(awk '/^Bundle-Version:/ { sub(/^[^:]+:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }' <<< "$manifest")
+                [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+([.][a-zA-Z0-9_-]+)?$ &&
+                    ( "$version" == "$release" || "$version" == "$release".* ) ]] || continue
+                previous=${bundle_jars[$expected]:-}
+                if [[ -n "$bundle_dir" && -n "$previous" ]]; then
+                    fail "Hay más de un JAR compatible para $expected en $bundle_dir."
+                fi
+                if [[ -z "$previous" || "$jar" -nt "$previous" ]]; then
+                    bundle_jars[$expected]=$jar
+                    bundle_versions[$expected]=$version
+                fi
+            done
+        done
+        if [[ -n "$plugin_jar" && -z ${bundle_jars[$bundle]:-} ]]; then
+            fail "El archivo indicado con --jar no es un JAR compatible de $bundle: $plugin_jar."
+        fi
+        for name in "${expected_bundles[@]}"; do
+            [[ -n ${bundle_jars[$name]:-} ]] || fail "Falta el JAR compilado de $name en ${bundle_dir:-el target del módulo}. Compila el plugin o usa --packs-only."
+            printf 'JAR seleccionado: %s\n' "${bundle_jars[$name]}"
+        done
+        printf 'Commit seleccionado para %s: %s\n' "$bundle" "$master"
+        commit_time=$(git -C "$plugin" show -s --format=%ct "$master")
+        if (( $(stat -c %Y -- "${bundle_jars[$bundle]}") < commit_time )); then
+            printf 'Aviso: el JAR tiene una fecha de modificación anterior al commit seleccionado.\n' >&2
+        fi
+        if [[ -n $(git -C "$plugin" status --porcelain -- "$bundle") ]]; then
+            printf 'Aviso: hay cambios locales en %s. Los 2Packs se validan contra el commit seleccionado.\n' "$bundle" >&2
+        fi
+        last_run=
+        for receipt in "$project/.environments/"*/bundle-run; do
+            [[ -f "$receipt" ]] || continue
+            mapfile -t previous_run < "$receipt"
+            [[ ${previous_run[0]:-} == "$common_dir" && ${previous_run[2]:-} == "$bundle"-*.jar ]] || continue
+            if [[ -z "$last_run" || "$receipt" -nt "$last_run" ]]; then
+                last_run=$receipt
             fi
         done
-    done
-    if [[ -n "$plugin_jar" && -z ${bundle_jars[$bundle]:-} ]]; then
-        fail "El archivo indicado con --jar no es un JAR compatible de $bundle: $plugin_jar."
-    fi
-    for name in "${expected_bundles[@]}"; do
-        [[ -n ${bundle_jars[$name]:-} ]] || fail "Falta el JAR compilado de $name en ${bundle_dir:-el target del módulo}. Compila el plugin o usa --packs-only."
-        printf 'JAR seleccionado: %s\n' "${bundle_jars[$name]}"
-    done
-    printf 'Commit seleccionado para %s: %s\n' "$bundle" "$master"
-    commit_time=$(git -C "$plugin" show -s --format=%ct "$master")
-    if (( $(stat -c %Y -- "${bundle_jars[$bundle]}") < commit_time )); then
-        printf 'Aviso: el JAR tiene una fecha de modificación anterior al commit seleccionado.\n' >&2
-    fi
-    if [[ -n $(git -C "$plugin" status --porcelain -- "$bundle") ]]; then
-        printf 'Aviso: hay cambios locales en %s. Los 2Packs se validan contra el commit seleccionado.\n' "$bundle" >&2
-    fi
-    last_run=
-    for receipt in "$project/.environments/"*/bundle-run; do
-        [[ -f "$receipt" ]] || continue
-        mapfile -t previous_run < "$receipt"
-        [[ ${previous_run[0]:-} == "$common_dir" && ${previous_run[2]:-} == "$bundle"-*.jar ]] || continue
-        if [[ -z "$last_run" || "$receipt" -nt "$last_run" ]]; then
-            last_run=$receipt
-        fi
-    done
-    if [[ -n "$last_run" ]]; then
-        mapfile -t previous_run < "$last_run"
-        last_jar="${last_run%/*}/bundles/${previous_run[2]}"
-        printf 'Último entorno disponible con arranque verificado: %s (commit %s).\n' "${last_run%/*}" "${previous_run[1]}"
-        if [[ "${previous_run[1]}" != "$master" ]] &&
-           git -C "$plugin" cat-file -e "${previous_run[1]}^{commit}" 2>/dev/null; then
-            git -C "$plugin" diff --stat "${previous_run[1]}" "$master" -- "$bundle"
-        fi
-        if [[ -f "$last_jar" ]]; then
-            if cmp -s -- "${bundle_jars[$bundle]}" "$last_jar"; then
-                printf 'El JAR seleccionado es idéntico al de ese arranque.\n'
-            else
-                printf 'El JAR seleccionado difiere del de ese arranque.\n'
+        if [[ -n "$last_run" ]]; then
+            mapfile -t previous_run < "$last_run"
+            last_jar="${last_run%/*}/bundles/${previous_run[2]}"
+            printf 'Último entorno disponible con arranque verificado: %s (commit %s).\n' "${last_run%/*}" "${previous_run[1]}"
+            if [[ "${previous_run[1]}" != "$master" ]] &&
+               git -C "$plugin" cat-file -e "${previous_run[1]}^{commit}" 2>/dev/null; then
+                git -C "$plugin" diff --stat "${previous_run[1]}" "$master" -- "$bundle"
+            fi
+            if [[ -f "$last_jar" ]]; then
+                if cmp -s -- "${bundle_jars[$bundle]}" "$last_jar"; then
+                    printf 'El JAR seleccionado es idéntico al de ese arranque.\n'
+                else
+                    printf 'El JAR seleccionado difiere del de ese arranque.\n'
+                fi
             fi
         fi
     fi
-fi
 
-pack_repos=()
-pack_commits=()
-pack_paths=()
-for index in "${!repos[@]}"; do
-    repo=${repos[index]}
-    commit=${commits[index]}
-    metadata=${module_manifests[index]%/MANIFEST.MF}
-    paths=$(git -C "$repo" ls-tree -r --name-only "$commit" -- "$metadata" |
-        awk '/(^|\/)META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
-    if ! "$packs_only"; then
-        name=${expected_bundles[index]}
-        jar=${bundle_jars[$name]}
-        embedded=$(unzip -Z1 "$jar" | awk '/^META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort)
-        if [[ -n "$embedded" ]]; then
-            source_packs=$(printf '%s\n' "$paths" | awk -F / 'NF { print "META-INF/" $NF }' | LC_ALL=C sort)
-            [[ "$embedded" == "$source_packs" ]] ||
-                fail "Los 2Packs del JAR de $name difieren de la revisión seleccionada. Usa el JAR compilado de esa revisión."
-            while IFS= read -r path; do
-                git -C "$repo" show "$commit:$path" | cmp -s - <(unzip -p "$jar" "META-INF/${path##*/}") ||
-                    fail "El 2Pack ${path##*/} del JAR de $name difiere de la revisión seleccionada."
-            done <<< "$paths"
+    pack_repos=()
+    pack_commits=()
+    pack_paths=()
+    for index in "${!repos[@]}"; do
+        repo=${repos[index]}
+        commit=${commits[index]}
+        metadata=${module_manifests[index]%/MANIFEST.MF}
+        paths=$(git -C "$repo" ls-tree -r --name-only "$commit" -- "$metadata" |
+            awk '/(^|\/)META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort -V)
+        if ! "$packs_only"; then
+            name=${expected_bundles[index]}
+            jar=${bundle_jars[$name]}
+            embedded=$(unzip -Z1 "$jar" | awk '/^META-INF\/2Pack(_[^/]+)?\.zip$/' | LC_ALL=C sort)
+            if [[ -n "$embedded" ]]; then
+                source_packs=$(printf '%s\n' "$paths" | awk -F / 'NF { print "META-INF/" $NF }' | LC_ALL=C sort)
+                [[ "$embedded" == "$source_packs" ]] ||
+                    fail "Los 2Packs del JAR de $name difieren de la revisión seleccionada. Usa el JAR compilado de esa revisión."
+                while IFS= read -r path; do
+                    git -C "$repo" show "$commit:$path" | cmp -s - <(unzip -p "$jar" "META-INF/${path##*/}") ||
+                        fail "El 2Pack ${path##*/} del JAR de $name difiere de la revisión seleccionada."
+                done <<< "$paths"
+            fi
         fi
-    fi
-    if [[ -z "$paths" ]]; then
-        if "$packs_only" && [[ "$repo" == "$plugin" ]]; then fail "No hay 2Packs activos en $metadata."; fi
-        printf 'La dependencia %s no declara 2Packs activos.\n' "$metadata"
-        continue
-    fi
-    while IFS= read -r path; do
-        pack_repos+=("$repo")
-        pack_commits+=("$commit")
-        pack_paths+=("$path")
-    done <<< "$paths"
-done
+        if [[ -z "$paths" ]]; then
+            if "$packs_only" && [[ "$repo" == "$plugin" ]]; then fail "No hay 2Packs activos en $metadata."; fi
+            printf 'La dependencia %s no declara 2Packs activos.\n' "$metadata"
+            continue
+        fi
+        while IFS= read -r path; do
+            pack_repos+=("$repo")
+            pack_commits+=("$commit")
+            pack_paths+=("$path")
+        done <<< "$paths"
+    done
+
+}
+
+if ! "$core_only"; then
+    prepare_plugins "$@"
+fi
 
 project_label="label=com.docker.compose.project=$environment"
 existing_containers=$(docker ps -aq --filter "$project_label")
@@ -638,7 +696,9 @@ for index in "${!pack_paths[@]}"; do
     printf '2Pack %s\n' "$path"
 done
 
-if "$current"; then
+if "$core_only"; then
+    touch "$workspace/core-only"
+elif "$current"; then
     printf '%s\n%s\n' "$common_dir" "$ticket" > "$workspace/current-branch"
 else
     git -C "$plugin" worktree add -b "$ticket" "$workspace/plugin" "$master"
@@ -666,7 +726,11 @@ start_services() (
     docker logs --follow "$postgres" &
     followers+=("$!")
 
-    printf 'Esperando a PostgreSQL para iniciar PackIn e iDempiere.\n'
+    if "$core_only"; then
+        printf 'Esperando a PostgreSQL para iniciar iDempiere.\n'
+    else
+        printf 'Esperando a PostgreSQL para iniciar PackIn e iDempiere.\n'
+    fi
     docker compose up -d idempiere || exit 1
     container=$(docker compose ps --all --quiet idempiere) || exit 1
     [[ -n "$container" ]] || exit 1

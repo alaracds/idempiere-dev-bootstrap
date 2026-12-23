@@ -19,6 +19,19 @@ Usa el directorio raíz del repositorio del plugin como argumento. Tras el arran
 
 Si el formulario de login permanece deshabilitado con una imagen 13 anterior a IDEMPIERE-7084, publica el puerto HTTPS como `8443`. Ese problema afecta el reenvío interno de eventos WebSocket cuando el puerto publicado difiere del puerto del contenedor. En ese caso, detén el entorno que ocupe `8443` antes de levantar otro en ese puerto. [Corrección en iDempiere](https://github.com/idempiere/idempiere/pull/3339)
 
+### Arrancar iDempiere sin plugins
+
+Usa este modo para comprobar la instalación base o reproducir un problema de la plataforma.
+
+```bash
+bin/inicializar-docker --core-only diagnostico 8443
+bin/inicializar-docker --core-only --status diagnostico
+bin/inicializar-docker --core-only --stop diagnostico
+bin/inicializar-docker --core-only --destroy diagnostico
+```
+
+El modo usa la semilla de iDempiere 13 y PostgreSQL. Omite los repositorios de plugins, PackIn y la instalación de JAR externos.
+
 ## Elegir la revisión y el contenido del entorno
 
 | Opción | Comportamiento |
