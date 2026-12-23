@@ -60,6 +60,35 @@ bin/inicializar-docker --destroy ../mi-plugin desarrollo
 - `--destroy` pide confirmación y elimina los contenedores, la red, el volumen PostgreSQL y los archivos del entorno. Conserva las imágenes compartidas. Si el inicializador creó una rama de ticket, intenta borrarla con la protección de Git. Usa `--keep-branch` si quieres conservarla. La rama de un entorno creado con `--current` se conserva automáticamente.
 - `--delete-branch PLUGIN RAMA` borra una rama local de prueba cuyo entorno ya fue retirado. Los comandos de eliminación admiten `--confirm` para ejecuciones sin interacción.
 
+## TLS de PostgreSQL en Docker
+
+Los entornos Docker usan `sslmode=verify-full` entre iDempiere y PostgreSQL. El bootstrap genera un certificado por entorno. PostgreSQL guarda la clave privada en su propio volumen e iDempiere monta el certificado de confianza en solo lectura.
+
+### Actualizar un entorno existente
+
+Antes de recrear los servicios, revisa los cambios de Compose. Conserva el nombre del proyecto, su archivo `.env`, el volumen PostgreSQL y los montajes personalizados. Para un entorno con el Compose estándar:
+
+```bash
+# Desde la raíz del bootstrap de la misma versión que el entorno
+bootstrap=$PWD
+cd .environments/mi-plugin-desarrollo
+cp -p compose.yaml compose.yaml.antes-de-tls
+install -m 755 "$bootstrap/docker/postgres-tls.sh" ./postgres-tls.sh
+cp "$bootstrap/docker/compose.yaml" ./compose.yaml
+docker compose config --quiet
+docker compose up -d --wait
+```
+
+Si el entorno tiene un Compose personalizado, incorpora los cambios TLS a ese archivo y conserva sus montajes y opciones. Evita `down --volumes` durante la actualización porque elimina la base. Para comprobar la conexión activa de iDempiere, consulta `pg_stat_ssl`:
+
+```bash
+docker compose exec -T postgres psql -X -U postgres -d postgres -c "
+SELECT s.ssl, s.version, count(*)
+FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid)
+WHERE a.application_name = 'iDempiere'
+GROUP BY s.ssl, s.version"
+```
+
 ## Aplicar 2Packs en PostgreSQL local
 
 Necesitas una distribución iDempiere 12 configurada y PostgreSQL local con `uuid-ossp` y un rol `adempiere` que pueda crear bases. Configura la autenticación con el mecanismo habitual de PostgreSQL y verifica que `idempiereEnv.properties` indique la nueva base, el host, el puerto y el usuario correctos.
