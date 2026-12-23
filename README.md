@@ -1,96 +1,74 @@
-# Inicialización de entornos iDempiere
+# iDempiere Dev Bootstrap para iDempiere 12
 
-Prepara una rama para un ticket y una base PostgreSQL de desarrollo con los 2Packs indicados.
+Crea un entorno de desarrollo o de prueba para plugins `12.0.0`. Docker inicia iDempiere y PostgreSQL, carga los 2Packs de los módulos seleccionados e instala sus bundles OSGi. También puedes usar PostgreSQL local para validar solo PackIn.
 
-| Rama | Contenido |
+## Arranque rápido con Docker
+
+Necesitas Bash, Git, Docker Engine con Compose v2 y `unzip`. Selecciona la rama del inicializador correspondiente a la versión de iDempiere.
+
+```bash
+git switch release-12
+# Validar los 2Packs de la rama activa del plugin.
+bin/inicializar-docker --local --current --packs-only ../mi-plugin validacion 8443
+
+# Levantar el plugin Java con JAR ya compilados.
+bin/inicializar-docker --local --current --bundles /ruta/jars ../mi-plugin desarrollo 8444
+```
+
+Usa el directorio raíz del repositorio del plugin como argumento. Tras el arranque, abre la URL HTTPS que imprime el script. Compose publica el servicio en loopback y guarda la base en un volumen del proyecto. `SYSTEM` es el cliente de PackIn predeterminado. Puedes indicar otro valor de búsqueda después del puerto.
+
+## Elegir la revisión y el contenido del entorno
+
+| Opción | Comportamiento |
 |---|---|
-| `main` | Script común |
-| `release-12` | Script y semilla SQL de iDempiere 12 |
-| `release-13` | Script y semilla SQL de iDempiere 13 |
+| `PLUGIN RAMA_TICKET` | Crea una rama de ticket nueva y un worktree desde el `master` seleccionado. Exige que ese `master` incluya la rama `12.0.0`. |
+| `--current PLUGIN [NOMBRE_ENTORNO]` | Usa el commit de la rama activa del plugin. Puedes asignar un nombre distinto al entorno para crear varios despliegues desde esa rama. |
+| `--local` | Usa las ramas Git locales. Docker y Maven pueden descargar imágenes o dependencias que falten. |
+| `--sync` | Exige que la sincronización con `origin` tenga éxito. En el modo automático el script ofrece usar las ramas locales si falla el remoto en una terminal interactiva. |
+| `--packs-only` | Aplica los 2Packs del plugin y sus dependencias. Omite la compilación y la instalación de JAR. |
+| `--bundles DIRECTORIO` | Usa los JAR suministrados desde ese directorio. Incluye un artefacto compatible por cada bundle externo requerido. |
+| `--jar ARCHIVO` | Selecciona el JAR principal. Puedes combinarlo con `--bundles` para suministrar las dependencias. |
 
-## Requisitos
+La selección de código y 2Packs se basa en los commits. Haz commit de los cambios que deban entrar en la compilación automática. Para los módulos externos el inicializador usa el release exacto de la plantilla, lee `Require-Bundle` del manifiesto y busca `Bundle-SymbolicName` en los repositorios vecinos. Puedes indicar repositorios adicionales después del cliente. Las dependencias obligatorias se procesan primero, incluidas las transitivas. Los bundles de plataforma los aporta la imagen.
 
-- Bash, Git, `psql`, `createdb` y `unzip`.
-- PostgreSQL local con el rol `adempiere` habilitado para crear bases y la extensión `uuid-ossp` disponible. Configura la autenticación mediante `.pgpass` u otro mecanismo de PostgreSQL.
-- Una distribución iDempiere de la misma versión que la rama seleccionada, configurada para la base nueva del ticket. Usa una distribución de desarrollo dedicada a este flujo. El script comprueba host, puerto, usuario y base en `idempiereEnv.properties`.
-- Un clon limpio del plugin, con `master` local y acceso a `origin/master`.
+## Compilar e instalar los bundles
 
-## Uso
+Si omites `--packs-only`, el flujo incluye los bundles Java. Sin artefactos explícitos, el inicializador utiliza el compilador de la plataforma Tycho para preparar el plugin y sus dependencias externas. Requiere Maven 3.9 o posterior, un JDK compatible y el repositorio p2 compilado de iDempiere.
 
-Selecciona la rama de la versión y ejecuta el script.
-
-```bash
-git switch release-12
-bin/inicializar ../mi-plugin ITSD-123 id12_itsd_123 /ruta/idempiere SYSTEM \
-  mi.bundle/META-INF/2Pack_1.0.0.zip \
-  mi.bundle/META-INF/2Pack_1.0.1.zip
-```
-
-`SYSTEM` es el valor de búsqueda del cliente en iDempiere. Usa el valor del cliente al que corresponda cada ejecución. Las rutas relativas de los ZIP se resuelven desde el clon del plugin. El orden de los argumentos determina el orden de instalación.
-
-Por defecto el script conecta a `localhost:5432` y usa `postgres` como base de mantenimiento. Puedes fijar `PGHOST`, `PGPORT` y `PGMAINTENANCE_DB`.
-
-El script sincroniza `master` por avance rápido, crea la rama del ticket, crea una base desde `template0`, restaura el SQL y ejecuta el cargador oficial por cada 2Pack. Si falla la restauración o la instalación, conserva la rama y la base para diagnóstico. Para volver a ejecutar el flujo completo, usa una rama y base nuevas.
-
-La auditoría de traducciones corresponde a la segunda etapa del flujo.
-
-## Entorno de ticket con Docker
-
-Usa Docker Engine y Docker Compose v2. Desde la rama del inicializador para iDempiere 12, ejecuta:
+Indica las rutas explícitamente si los checkouts están separados. Ambos deben corresponder a iDempiere 12.
 
 ```bash
-git switch release-12
-bin/inicializar-docker ../plugins/com.cdsoftware.finreport ITSD-123 18443
+IDEMPIERE_REPOSITORY=/ruta/idempiere12/sources/idempiere \
+IDEMPIERE_TARGET_PLATFORM_DIR=/ruta/idempiere12/utilidades/idempiere-target-platform-plugin \
+bin/inicializar-docker --local --current ../mi-plugin compilacion 8443
 ```
 
-El primer argumento es la raíz del repositorio del plugin. También puedes usar su nombre si está en `../plugins`. El puerto predeterminado es `8443` y el cuarto argumento permite indicar el valor de cliente, que por defecto es `SYSTEM`.
+La caché `.build-cache/` permite reutilizar los JAR de la misma cadena de compilación. Cuando un JAR incluye 2Packs, deben coincidir con los ZIP de la revisión seleccionada. El inicializador aplica los paquetes, registra los bundles y comprueba su estado en Equinox. Si falla PackIn, el comando muestra el paquete, su origen y el error, y conserva el entorno para diagnóstico.
 
-El inicializador lee `Require-Bundle` del commit que va a probar y carga primero los 2Packs de los bundles obligatorios externos, incluidas sus dependencias transitivas. Busca los módulos por `Bundle-SymbolicName` en los repositorios junto al plugin principal, incluso si el repositorio tiene otro nombre o varios módulos. Puedes indicar otra ruta como plugin previo. El inicializador identifica los bundles incluidos en la imagen de iDempiere y carga los 2Packs de los módulos externos requeridos. Por defecto también instala los JAR externos en OSGi. Si PackIn detecta una dependencia ausente, el inicializador muestra el error, sale con un código distinto de cero y detiene el arranque de iDempiere. Para probar una composición elegida de antemano, puedes indicar plugins previos después del cliente. Para cada dependencia se usa la rama de release exacta de la plantilla.
+## Operar y retirar un entorno Docker
 
-Por defecto el script intenta actualizar las referencias de `origin`. Si falla la sincronización de un repositorio, pregunta si quieres continuar con sus ramas locales. Enter cancela. Para una ejecución sin terminal, elige `--local` si quieres omitir el remoto. Comprueba que exista la rama con la versión exacta de la plantilla, por ejemplo `12.0.0`, que esté incorporada en `master` y que el `Bundle-Version` de ambos commits coincida. Crea la rama del ticket desde el commit de `master` en un worktree aparte. Los cambios sin commit del clon original quedan fuera de la prueba. Usa `--sync` para exigir que la sincronización tenga éxito o `--local` para usar directamente las ramas locales. En ambos casos se valida la compatibilidad de versión antes de arrancar Docker.
-
-PostgreSQL importa la plantilla SQL en un volumen propio. La imagen oficial configura iDempiere y ejecuta PackIn para los ZIP versionados en `META-INF` antes de iniciar la aplicación. Si hay varios, se cargan en orden de versión. Durante el arranque se muestran en directo los logs de PostgreSQL y de iDempiere, incluida la salida de PackIn. Si PackIn falla, el comando informa el error y conserva el entorno y los logs. El entorno prepara los metadatos del plugin. Para probar las funciones Java, inicia el entorno con los bundles compilados.
-
-Abre la URL que imprime el script al quedar disponible iDempiere. Desde el directorio del entorno puedes consultar `docker compose logs`, detenerlo con `docker compose stop` y levantarlo de nuevo con `docker compose up -d`. La base vive en Docker y la interfaz HTTPS solo se publica en el equipo local.
-
-[Imagen oficial de iDempiere](https://github.com/idempiere/idempiere-docker)
-
-### Instalar el plugin Java
-
-Sin artefactos explícitos, el inicializador compila el plugin principal y sus dependencias externas en un mismo reactor Tycho. Reutiliza los JAR de `.build-cache/` cuando coinciden las revisiones del plugin y sus dependencias, los insumos registrados de la plataforma y las huellas de los artefactos. La primera ejecución compila la cadena. Necesita Maven 3.9 o posterior, un JDK y el repositorio p2 compilado de iDempiere. Busca el compilador en `../../utilidades/idempiere-target-platform-plugin`, relativo al inicializador. Puedes configurar otra ruta con `IDEMPIERE_TARGET_PLATFORM_DIR` y otro checkout de iDempiere con `IDEMPIERE_REPOSITORY`.
-
-Puedes indicar un directorio de artefactos con `--bundles`, seleccionar el JAR principal con `--jar` o usar `--packs-only` para validar únicamente el diccionario. Si el JAR contiene 2Packs, estos deben coincidir con los de la revisión seleccionada. Tras aplicar los paquetes, el inicializador instala los JAR y verifica su estado en Equinox.
-
-Para levantar Docker desde la rama activa del clon:
+Indica el mismo plugin y nombre de entorno que usaste al crearlo.
 
 ```bash
-bin/inicializar-docker --current --local ../plugins/com.cdsoftware.credentialmanager 18481
+bin/inicializar-docker --status ../mi-plugin desarrollo
+bin/inicializar-docker --stop ../mi-plugin desarrollo
+bin/inicializar-docker --destroy ../mi-plugin desarrollo
 ```
 
-`--current` detecta la rama activa del repositorio y toma su commit local. Conserva el clon y la rama al destruir el entorno. Haz commit de los cambios de código y 2Pack que quieras incluir en la compilación automática.
+- `--status` muestra los servicios activos y detenidos.
+- `--stop` detiene los contenedores y conserva PostgreSQL. Para reanudar, ejecuta `docker compose up -d --wait` desde la carpeta que imprimió el inicializador. En esa carpeta, `docker compose logs --follow` muestra los logs.
+- `--destroy` pide confirmación y elimina los contenedores, la red, el volumen PostgreSQL y los archivos del entorno. Conserva las imágenes compartidas. Si el inicializador creó una rama de ticket, intenta borrarla con la protección de Git. Usa `--keep-branch` si quieres conservarla. La rama de un entorno creado con `--current` se conserva automáticamente.
+- `--delete-branch PLUGIN RAMA` borra una rama local de prueba cuyo entorno ya fue retirado. Los comandos de eliminación admiten `--confirm` para ejecuciones sin interacción.
 
-Puedes indicar un nombre de entorno entre el plugin y el puerto, por ejemplo `--current --local ../plugins/com.cdsoftware.credentialmanager destino 18482`. Así puedes crear otro despliegue desde la misma rama activa. Para consultar, detener o destruir ese despliegue, pasa el mismo nombre, `destino`.
+## Aplicar 2Packs en PostgreSQL local
 
-### Consultar o detener un entorno
-
-Desde la raíz del inicializador, indica el plugin y la rama del ticket.
+Necesitas una distribución iDempiere 12 configurada y PostgreSQL local con `uuid-ossp` y un rol `adempiere` que pueda crear bases. Configura la autenticación con el mecanismo habitual de PostgreSQL y verifica que `idempiereEnv.properties` indique la nueva base, el host, el puerto y el usuario correctos.
 
 ```bash
-bin/inicializar-docker --status ../plugins/com.cdsoftware.finreport ITSD-123
-bin/inicializar-docker --stop ../plugins/com.cdsoftware.finreport ITSD-123
+bin/inicializar ../mi-plugin ITSD-123 id_prueba /ruta/idempiere SYSTEM \
+  mi.bundle/META-INF/2Pack_1.0.0.zip
 ```
 
-`--status` muestra los contenedores activos y detenidos. `--stop` detiene los servicios y conserva el volumen de PostgreSQL.
+El script sincroniza `master` por avance rápido, crea la rama local, restaura la semilla y aplica los ZIP en el orden indicado. Resuelve rutas relativas desde el repositorio del plugin. Puedes configurar `PGHOST`, `PGPORT` y `PGMAINTENANCE_DB`. Usa una base nueva por ejecución.
 
-### Destruir un entorno
-
-El comando muestra qué se eliminará y pide confirmación en la terminal. Escribe `s` para continuar. Pulsa Enter para cancelar. Usa `--confirm` para autorizar la destrucción en una ejecución sin interacción.
-
-```bash
-bin/inicializar-docker --destroy ../plugins/com.cdsoftware.finreport ITSD-123
-bin/inicializar-docker --destroy ../plugins/com.cdsoftware.finreport ITSD-123 --confirm
-```
-
-La destrucción elimina los contenedores, la red, el volumen PostgreSQL y el directorio del entorno. Comprueba que Docker no registre recursos restantes del proyecto. Conserva las imágenes compartidas. Para un entorno creado con una rama de prueba, también elimina esa rama si Git puede hacerlo de forma segura. Usa `--keep-branch` para conservarla. Las ramas utilizadas con `--current` siempre se conservan.
-
-Si el worktree de prueba contiene cambios o archivos locales, el comando se detiene. Para ramas con commits pendientes, usa `--keep-branch` para retirar Docker y conservar el trabajo. La opción `--delete-branch` sigue disponible para ramas de entornos ya retirados.
+[Semilla PostgreSQL](templates/README.md) · [Código del inicializador Docker](bin/inicializar-docker)
