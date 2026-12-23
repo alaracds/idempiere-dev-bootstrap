@@ -605,9 +605,9 @@ existing_networks=$(docker network ls -q --filter "$project_label")
 mkdir -p "$project/.environments"
 mkdir "$workspace" || fail "Ya existe el entorno $workspace."
 printf 'Entorno del ticket: %s\n' "$workspace"
-cp -- "$project/docker/"{compose.yaml,init-db.sh,idempiere} "$project/templates/base.sql" "$workspace/"
+cp -- "$project/docker/"{compose.yaml,init-db.sh,postgres-tls.sh,idempiere} "$project/templates/base.sql" "$workspace/"
 # The containers run with different UIDs from the user staging these mounts.
-chmod 755 "$workspace/"{init-db.sh,idempiere}
+chmod 755 "$workspace/"{init-db.sh,postgres-tls.sh,idempiere}
 chmod 644 "$workspace/base.sql"
 mkdir -m 755 "$workspace/packin"
 mkdir -m 755 "$workspace/bundles"
